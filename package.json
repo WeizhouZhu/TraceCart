@@ -6,13 +6,16 @@
   "packageManager": "pnpm@11.25.0",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
-    "dev:server": "tsx watch server/app.ts",
-    "build": "vite build",
-    "start": "tsx server/app.ts",
+    "dev:server": "tsx watch runtime/start.ts",
+    "build": "vite build && vite build --config vite.control.config.ts && node deploy/finalize-control.mjs && node deploy/build-human-capture.mjs",
+    "start": "tsx runtime/start.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "tsc --noEmit && vitest run && vite build",
-    "data:prune-low-info": "tsx server/prune-low-information.ts"
+    "check": "tsc --noEmit && vitest run && vite build && vite build --config vite.control.config.ts && node deploy/finalize-control.mjs && node deploy/build-human-capture.mjs",
+    "data:issue-human": "tsx runtime/cli/issue-human-ticket.ts",
+    "data:verify": "tsx runtime/cli/verify-cli.ts",
+    "data:revoke-ticket": "tsx runtime/cli/revoke-ticket.ts",
+    "data:issue-script": "tsx runtime/cli/issue-script-ticket.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.2",

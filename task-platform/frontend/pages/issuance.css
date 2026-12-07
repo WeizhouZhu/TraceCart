@@ -1,0 +1,10 @@
+/* 与采集工作台复用ops导航、页头、卡片和颜色，不另建一套主题。 */
+.issue-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:22px;align-items:start}
+.issue-card{padding:24px}.issue-card h2{margin:0 0 12px;font-size:17px}.issue-muted,.issue-card small,.issue-card>p{color:var(--ops-muted);font-size:13px;line-height:1.7}
+.issue-card form{display:grid;gap:18px;margin-top:22px}.issue-card label{display:grid;gap:7px;font-size:13px;font-weight:600;color:#41516a}
+.issue-card input,.issue-card select{width:100%;min-height:40px;padding:9px 12px;border:1px solid var(--ops-line);border-radius:8px;background:#fff;color:var(--ops-ink);font:inherit}
+.issue-card small{font-weight:400}.issue-preview,.issue-help{padding:16px;border:1px solid #dce6fc;border-radius:10px;background:#f6f9ff;font-size:13px;line-height:1.8}.issue-preview p,.issue-help p{margin:6px 0 0}
+.issue-primary,.issue-actions button,.issue-actions a{display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:9px 16px;border:1px solid var(--ops-line);border-radius:8px;background:#fff;color:var(--ops-ink);font:inherit;font-size:13px;font-weight:600;text-decoration:none;cursor:pointer}
+.issue-primary{background:var(--ops-blue);color:#fff;border-color:var(--ops-blue)}.issue-primary:disabled{opacity:.5;cursor:not-allowed}.issue-actions{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0}.issue-tag{display:inline-block;padding:4px 9px;background:#edf3ff;color:#2859d9;border-radius:6px;font-size:12px}
+.issue-link{display:block;overflow-wrap:anywhere;background:#f5f7fb;padding:14px;border-radius:8px;margin:14px 0}.issue-empty{display:grid;min-height:210px;place-items:center;color:var(--ops-muted);font-size:13px}.issue-result .issue-help{margin-top:24px}.issue-notice{padding:12px;background:#fff6e8;border-radius:8px;font-size:13px}
+@media(max-width:760px){.issue-layout{grid-template-columns:1fr}.issue-card{padding:20px}}

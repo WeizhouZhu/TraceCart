@@ -1,0 +1,18 @@
+.context-reader { border:1px solid #e2e9f2;border-radius:12px;padding:16px;margin-top:18px;min-width:0;background:#fafcfe; }
+.context-reader-head { display:flex;align-items:flex-start;gap:16px;justify-content:space-between; }
+.context-reader h3 { margin:0;font-size:14px; }.context-reader-head p { color:#718096;font-size:12px;line-height:1.7;margin:7px 0 0; }
+.context-reader button { height:38px;min-height:38px;align-self:start;flex:none;white-space:nowrap; }
+.context-reader-filters { display:grid;grid-template-columns:1.4fr 1fr;gap:12px;margin:18px 0; }
+.context-reader-filters label { display:grid;gap:6px;font-size:12px;color:#64748b; }
+.context-reader-filters input,.context-reader-filters select { width:100%;min-width:0;border:1px solid #d8e1ed;border-radius:8px;padding:9px;font:inherit;background:white; }
+.context-message-list { display:grid;gap:12px;max-height:760px;overflow:auto;overscroll-behavior:contain; }
+.context-message { background:white;border:1px solid #e1e8f2;border-radius:10px;min-width:0;padding:14px; }
+.context-message.is-assistant { border-left:3px solid #5680d2; }
+.context-message header { display:flex;align-items:center;gap:10px;color:#667c98;font-size:11px;flex-wrap:wrap;margin-bottom:10px; }
+.context-message header strong { color:#314e77;font-size:12px; }.context-message time { margin-left:auto; }
+.context-message pre { white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;margin:6px 0 12px;font:12px/1.8 system-ui,sans-serif;color:#43546b; }
+.context-field-label { display:block;color:#61789a;font-size:11px; }.context-message details { margin-top:10px; }.context-message summary { cursor:pointer;color:#42649a;font-size:12px;line-height:1.8; }
+.context-message img { display:block;max-width:100%;height:auto;margin-top:12px;border-radius:6px;border:1px solid #e3e9f3; }
+.context-reader-pages { display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:16px;font-size:12px;color:#6d7e97; }
+.context-reader-pages button { padding:7px 12px;border:1px solid #d9e3f1;border-radius:8px;background:white;color:#426089;cursor:pointer; }.context-reader-pages button:disabled{opacity:.45;cursor:not-allowed}
+@media(max-width:600px){.context-reader-head{flex-direction:column}.context-reader-filters{grid-template-columns:1fr}.context-message time{margin-left:0}.context-reader{padding:12px}}

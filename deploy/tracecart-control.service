@@ -1,0 +1,25 @@
+[Unit]
+Description=TraceCart control and ticket service
+After=network.target
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/srv/tracecart/current
+EnvironmentFile=/srv/tracecart/shared/tracecart.env
+Environment=TRACECART_SURFACE=control
+Environment=HOST=127.0.0.1
+Environment=PORT=3102
+Environment=CONTROL_ORIGIN=https://42.193.237.190:3101
+Environment=COOKIE_SECURE=true
+ExecStart=/usr/bin/env TRACECART_SURFACE=control HOST=127.0.0.1 PORT=3102 CONTROL_ORIGIN=https://42.193.237.190:3101 COOKIE_SECURE=true /usr/bin/npm start
+Restart=always
+RestartSec=4
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/srv/tracecart/shared/data
+[Install]
+WantedBy=multi-user.target
+

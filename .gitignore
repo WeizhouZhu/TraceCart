@@ -12,6 +12,7 @@ coverage/
 *.log
 *.pid
 /data/
+.local-test/
 uploads/
 
 # Local configuration and secrets

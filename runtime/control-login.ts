@@ -1,0 +1,6 @@
+/** 匿名控制入口自带样式和登录逻辑，不加载受保护的管理资源。 */
+export const controlLoginDocument = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>管理登录</title>
+<style>body{font-family:system-ui;background:#f5f6f8;margin:0;display:grid;min-height:100vh;place-items:center}main{background:white;padding:2rem;border-radius:12px;max-width:320px}input,button{box-sizing:border-box;width:100%;padding:12px;margin-top:16px}p{color:#555}</style></head>
+<body><main><h1>管理登录</h1><p>请验证管理员身份后继续。</p><form id="login"><label>管理员密码<input name="password" type="password" required autocomplete="current-password"></label><button>验证并进入</button><p id="message" role="alert"></p></form></main>
+<script>document.getElementById('login').addEventListener('submit',async function(event){event.preventDefault();const button=this.querySelector('button');button.disabled=true;try{const response=await fetch('/api/admin/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:this.elements.password.value})});if(!response.ok)throw new Error('验证失败，请重试。');location.replace(location.pathname==='/tasks'?'/tasks':'/');}catch(error){document.getElementById('message').textContent=error.message;button.disabled=false;}});</script></body></html>`;
