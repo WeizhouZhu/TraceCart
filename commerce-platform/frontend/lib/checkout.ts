@@ -59,7 +59,7 @@ export function getCheckoutAddressErrors(address: CheckoutDraft["address"]): Che
   else if (recipient.length > 30) errors.recipient = "收货人姓名不能超过 30 个字符";
 
   if (!phone) errors.phone = "请输入收货手机号";
-  else if (!/^(?:1[3-9]\d{9}|100\d{8})$/.test(phone)) errors.phone = "请输入有效的 11 位手机号或仿真测试号";
+  else if (!/^(?:1[3-9]\d{9}|100\d{8})$/.test(phone)) errors.phone = "请输入有效的 11 位手机号";
 
   if (!address.province) errors.province = "请选择省份";
   else if (!province) errors.province = "当前省份不在配送范围内，请重新选择";
