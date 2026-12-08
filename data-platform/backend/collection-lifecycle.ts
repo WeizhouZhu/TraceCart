@@ -1,4 +1,4 @@
-import { effectiveResumptions } from "../../contracts/collection-state";
+import { activeCompletion, effectiveResumptions } from "../../contracts/collection-state";
 import { createHash, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { StoredSession } from "../../contracts/runtime";
@@ -107,7 +107,8 @@ export function registerCollectionLifecycle(routes: FastifyInstance, deps: Lifec
         }
         if (task.label !== "ai") throw new Error("agent context requires an agent task");
         const rows = deps.store.records(task.id);
-        if (deps.finalVerdict(task, rows).status !== "passed") throw new Error("business task has not succeeded");
+        const completion = activeCompletion(rows.filter(row => row.sessionId === session.sessionId));
+        if (!completion || completion.data.terminalCandidate === true) throw new Error("collection has not ended");
         const runId = String(body?.runId ?? "");
         const sha256 = String(body?.sha256 ?? "");
         const content = body?.content;

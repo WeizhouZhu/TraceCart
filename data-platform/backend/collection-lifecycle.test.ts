@@ -10,7 +10,7 @@ import type { TaskInstance } from "../../contracts/task";
 import type { TaskVerdict } from "../../contracts/research";
 import { registerCollectionLifecycle, completeCollection, resumeCollection } from "./collection-lifecycle";
 
-test("trusted lifecycle requires persisted document completeness and archives only complete successful context", async () => {
+test.each(["incomplete", "passed"] as const)("archives %s task context after collection ends", async status => {
   const directory = mkdtempSync(path.join(tmpdir(), "tracecart-lifecycle-"));
   const db = new ResearchDatabase(path.join(directory, "data.sqlite"));
   const app = Fastify();
@@ -18,11 +18,11 @@ test("trusted lifecycle requires persisted document completeness and archives on
   db.issue(task, "digest", "2099-01-01");
   const session = { sessionId: "s", collectionTaskId: task.id, startedAt: task.issuedAt } as StoredSession;
   db.claim("digest", session);
-  let successful = false;
+  const successful = status === "passed";
   registerCollectionLifecycle(app, { store: db, sessions: new Map([[session.sessionId, session]]),
     authorize: request => request.headers.authorization === "Bearer trusted", now: () => new Date().toISOString(),
-    businessVerdict: () => ({ status: successful ? "passed" : "incomplete" }) as TaskVerdict,
-    finalVerdict: () => ({ taskId: task.id, verifiedAt: new Date().toISOString(), qualityPassed: successful, status: successful ? "passed" : "incomplete" }) as TaskVerdict,
+    businessVerdict: () => ({ status }) as TaskVerdict,
+    finalVerdict: () => ({ taskId: task.id, verifiedAt: new Date().toISOString(), qualityPassed: successful, status }) as TaskVerdict,
     record: (_session, kind, data) => db.record(task.id, session.sessionId, kind, data) });
   const send = (action: string, payload: object, authorized = true) => app.inject({ method: "POST", url: "/api/collection/" + action,
     headers: authorized ? { authorization: "Bearer trusted" } : {}, payload: { taskId: task.id, ...payload } });
@@ -31,22 +31,27 @@ test("trusted lifecycle requires persisted document completeness and archives on
     expect((await send("start", {})).json().committed).toBe(true);
     await send("start", {});
     expect(db.records(task.id).filter(row => row.kind === "collection_started")).toHaveLength(1);
+    const json = JSON.stringify({ messages: [{ role: "assistant", content: "done" }], artifacts: [{ mimeType: "image/png", base64: "YWJj" }] });
+    const sha256 = createHash("sha256").update(json).digest("hex");
+    const part = { runId: "run", partCount: 2, sha256 };
+    const firstPart = { ...part, partIndex: 0, content: json.slice(0, 20) };
     const documents = [{ documentId: "doc", finalSequence: 2, eventCount: 2 }];
     db.record(task.id, session.sessionId, "trajectory", { documentId: "doc", sequence: 1 });
     expect((await send("end", { documents })).statusCode).toBe(409);
     expect(db.records(task.id).some(row => row.kind === "collection_completed")).toBe(false);
+    const beforeEnd = await send("context", firstPart);
+    expect(beforeEnd.statusCode).toBe(409);
+    expect(beforeEnd.json()).toEqual({ message: "collection has not ended" });
+    expect(db.records(task.id).some(row => row.kind === "agent_context_chunk")).toBe(false);
     db.record(task.id, session.sessionId, "trajectory", { documentId: "doc", sequence: 2, eventType: "document_end", payloadJson: JSON.stringify({ finalSequence: 2, eventCount: 2 }) });
     expect((await send("end", { documents })).json()).toMatchObject({ committed: true, eventCount: 2 });
-    const json = JSON.stringify({ messages: [{ role: "assistant", content: "done" }], artifacts: [{ mimeType: "image/png", base64: "YWJj" }] });
-    const sha256 = createHash("sha256").update(json).digest("hex");
-    const part = { runId: "run", partCount: 2, sha256 };
-    expect((await send("context", { ...part, partIndex: 0, content: json.slice(0, 20) })).statusCode).toBe(409);
-    successful = true;
     expect((await send("context", { ...part, partIndex: 1, content: json.slice(20) })).json().archived).toBe(false);
-    expect((await send("context", { ...part, partIndex: 0, content: json.slice(0, 20) })).json().archived).toBe(true);
-    expect((await send("context", { ...part, partIndex: 0, content: json.slice(0, 20) })).json().archived).toBe(true);
+    expect((await send("context", firstPart)).json().archived).toBe(true);
+    expect((await send("context", firstPart)).json().archived).toBe(true);
     expect(db.records(task.id).filter(row => row.kind === "agent_context_archive")).toHaveLength(1);
     expect(db.records(task.id).filter(row => row.kind === "agent_context_review")).toHaveLength(1);
+    expect(db.db.prepare("SELECT is_valid, validity_reason FROM sessions WHERE id = ?").get(session.sessionId))
+      .toMatchObject({ is_valid: Number(successful), validity_reason: successful ? "passed" : "task_not_passed" });
     const reviews = await app.inject({ url: "/api/collection/context-review?taskId=" + task.id, headers: { authorization: "Bearer trusted" } });
     expect(reviews.json().reviews[0]).toMatchObject({ runId: "run", sha256, automaticExclusion: false, decision: "retain", scannedResponses: 1 });
     expect((await app.inject({ url: "/api/collection/context-review?taskId=" + task.id })).statusCode).toBe(403);
