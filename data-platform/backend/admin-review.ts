@@ -25,22 +25,35 @@ type ReviewRow = {
   validatedAt: string | null;
   validityReason: string;
 };
-/** 与导出一致：请求可跨越开始边界，但不能在结束之后才发起。别名仅由内部代码提供。 */
-export const requestWindowSql = (alias: string) => `
-  COALESCE(json_extract(${alias}.data_json,'$.appReceivedAt'),${alias}.occurred_at)<=COALESCE(
-    (SELECT MAX(COALESCE(json_extract(e.data_json,'$.completedAt'),e.occurred_at)) FROM records e WHERE e.task_id=${alias}.task_id AND e.session_id=${alias}.session_id AND e.kind='collection_completed'),'9999')
-  AND ${alias}.occurred_at>=COALESCE(
-    (SELECT MIN(COALESCE(json_extract(b.data_json,'$.startedAt'),b.occurred_at)) FROM records b WHERE b.task_id=${alias}.task_id AND b.session_id=${alias}.session_id AND b.kind='collection_started'),'0000')`;
+/** SQL 表达式仅由内部调用者提供。 */
+export function requestWindowBounds(task: string, session: string) {
+  return {
+    start: `COALESCE((SELECT MIN(COALESCE(json_extract(b.data_json,'$.startedAt'),b.occurred_at))
+      FROM records b WHERE b.task_id=${task} AND b.session_id=${session} AND b.kind='collection_started'),'0000')`,
+    end: `COALESCE((SELECT MAX(COALESCE(json_extract(e.data_json,'$.completedAt'),e.occurred_at))
+      FROM records e WHERE e.task_id=${task} AND e.session_id=${session} AND e.kind='collection_completed'),'9999')`,
+  };
+}
+
+/** 请求可跨越开始边界，但不能在结束之后才发起。 */
+export function requestWindowSql(alias: string) {
+  const { start, end } = requestWindowBounds(`${alias}.task_id`, `${alias}.session_id`);
+  return `COALESCE(json_extract(${alias}.data_json,'$.appReceivedAt'),${alias}.occurred_at)<=${end}
+    AND ${alias}.occurred_at>=${start}`;
+}
 // 票据使用相关子查询，不让重签票据把同一任务复制成多行。
 const taskProjection = `SELECT t.data_json AS task, v.data_json AS verdict,
   t.is_valid AS isValid,t.manual_invalidated AS manualInvalidated,t.validated_at AS validatedAt,t.validity_reason AS validityReason,
-  (SELECT COUNT(*) FROM records r WHERE r.task_id=t.id AND r.kind IN ('request','post_collection_request') AND (t.is_valid=0 OR (${requestWindowSql('r')}))) AS requestCount,
-  (SELECT COUNT(*) FROM records r WHERE r.task_id=t.id AND r.kind='trajectory') AS trajectoryCount,
-  (SELECT MIN(s.data_version) FROM sessions s WHERE s.task_id=t.id) AS dataVersion,t.task_version AS taskRevision,t.task_sequence AS taskSequence,t.sample_id AS sampleId,
-  (SELECT MIN(s.started_at) FROM sessions s WHERE s.task_id=t.id) AS collectedAt,
+  (SELECT COUNT(*) FROM completed_sessions s CROSS JOIN records r ON r.task_id=s.task_id AND r.session_id=s.id
+    WHERE s.task_id=t.id AND r.kind IN ('request','post_collection_request') AND (t.is_valid=0 OR (${requestWindowSql('r')}))) AS requestCount,
+  (SELECT COUNT(*) FROM completed_sessions s CROSS JOIN records r ON r.task_id=s.task_id AND r.session_id=s.id
+    WHERE s.task_id=t.id AND r.kind='trajectory') AS trajectoryCount,
+  (SELECT MIN(s.data_version) FROM completed_sessions s WHERE s.task_id=t.id) AS dataVersion,t.task_version AS taskRevision,t.task_sequence AS taskSequence,t.sample_id AS sampleId,
+  (SELECT MIN(s.started_at) FROM completed_sessions s WHERE s.task_id=t.id) AS collectedAt,
   (SELECT k.expires_at FROM tickets k WHERE k.task_id=t.id ORDER BY k.expires_at DESC,k.id DESC LIMIT 1) AS expiresAt,
-  (SELECT MAX(k.used_at) FROM tickets k WHERE k.task_id=t.id) AS usedAt
-  FROM tasks t LEFT JOIN verdicts v ON v.task_id=t.id`;
+  (SELECT MAX(k.used_at) FROM tickets k WHERE k.task_id=t.id) AS usedAt`;
+
+const hasCompletedSession = "EXISTS (SELECT 1 FROM completed_sessions s WHERE s.task_id=t.id)";
 
 function taskSummary(row: ReviewRow, task: TaskInstance = JSON.parse(row.task)): ReviewTask {
   const verdict = row.verdict ? JSON.parse(row.verdict) as TaskVerdict : null;
@@ -62,10 +75,11 @@ function taskSummary(row: ReviewRow, task: TaskInstance = JSON.parse(row.task)):
 
 export function listReviewTasks(research: ReviewQueryStore, query: Record<string, unknown>, scenarioIds: readonly string[], validOnly = false) {
   const filters: string[] = validOnly ? ["t.is_delete=0", "t.is_valid=1"] : ["t.is_delete=0"];
+  filters.push(hasCompletedSession);
   if (query.validation === "invalid") filters.push("t.is_valid=0");
   const args: SQLInputValue[] = [];
   if (typeof query.sampleId === "string" && query.sampleId.trim()) {
-    filters.push("(instr(t.sample_id,?)=1 OR EXISTS(SELECT 1 FROM sessions sx WHERE sx.task_id=t.id AND instr(sx.sample_id,?)=1))");
+    filters.push("(instr(t.sample_id,?)=1 OR EXISTS(SELECT 1 FROM completed_sessions sx WHERE sx.task_id=t.id AND instr(sx.sample_id,?)=1))");
     const sample = query.sampleId.trim().slice(0, 80);
     args.push(sample, sample);
   }
@@ -88,7 +102,11 @@ export function listReviewTasks(research: ReviewQueryStore, query: Record<string
   const total = Number(research.db.prepare(`SELECT COUNT(*) AS n FROM tasks t ${where}`).get(...args)!.n);
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const page = Number.isSafeInteger(requestedPage) ? Math.min(pageCount, Math.max(1, requestedPage)) : 1;
-  const rows = research.db.prepare(`${taskProjection} ${where} ORDER BY t.issued_at DESC,t.id DESC LIMIT ? OFFSET ?`)
+  const rows = research.db.prepare(`WITH page AS MATERIALIZED (
+    SELECT t.id FROM tasks t ${where} ORDER BY t.issued_at DESC,t.id DESC LIMIT ? OFFSET ?
+  )
+  ${taskProjection} FROM page CROSS JOIN tasks t ON t.id=page.id
+  LEFT JOIN verdicts v ON v.task_id=t.id ORDER BY t.issued_at DESC,t.id DESC`)
     .all(...args, pageSize + 1, (page - 1) * pageSize) as unknown as ReviewRow[];
   return { tasks: rows.slice(0, pageSize).map((row) => taskSummary(row)), hasMore: rows.length > pageSize,
     total, page, pageSize, pageCount };
@@ -103,13 +121,16 @@ export function canonicalReviewScenario(task: Pick<TaskInstance, "scenarioId" | 
 }
 
 export function getReviewDetail(research: ReviewQueryStore, taskId: string): ReviewDetail | null {
-  const row = research.db.prepare(`${taskProjection} WHERE t.id=? AND t.is_delete=0`).get(taskId) as ReviewRow | undefined;
+  const row = research.db.prepare(`${taskProjection} FROM tasks t LEFT JOIN verdicts v ON v.task_id=t.id
+    WHERE t.id=? AND t.is_delete=0 AND ${hasCompletedSession}`).get(taskId) as ReviewRow | undefined;
   if (!row) return null;
   const task = JSON.parse(row.task) as TaskInstance;
   const sessions = research.db.prepare(`SELECT s.id,s.sample_id AS sampleId,s.started_at AS startedAt,
     (SELECT COUNT(*) FROM records r WHERE r.task_id=s.task_id AND r.session_id=s.id AND r.kind='trajectory') AS trajectoryCount
-    FROM sessions s WHERE s.task_id=? ORDER BY s.started_at,s.id`).all(taskId) as unknown as ReviewDetail["sessions"];
-  const contextReviews = research.db.prepare("SELECT id,kind,data_json FROM records WHERE task_id=? AND kind IN ('agent_context_review','agent_context_manual_review') ORDER BY occurred_at,rowid")
+    FROM completed_sessions s WHERE s.task_id=? ORDER BY s.started_at,s.id`).all(taskId) as unknown as ReviewDetail["sessions"];
+  const contextReviews = research.db.prepare(`SELECT r.id,r.kind,r.data_json FROM completed_sessions s
+    CROSS JOIN records r ON r.task_id=s.task_id AND r.session_id=s.id
+    WHERE s.task_id=? AND r.kind IN ('agent_context_review','agent_context_manual_review') ORDER BY r.occurred_at,r.rowid`)
     .all(taskId).map(row => ({ ...JSON.parse(String(row.data_json)), id: String(row.id), kind: String(row.kind) }) as Record<string, unknown>);
   return { task: { ...taskSummary(row, task), text: task.taskText ?? "", recoveryFault: task.recoveryFault ?? null }, sessions, contextReviews };
 }
@@ -172,7 +193,7 @@ function normalizedPoint(ratio: number | null, coordinate: number | null, extent
 
 export function getReviewTrajectory(research: ReviewQueryStore, taskId: string, sessionId: string,
   resolveProductTitle: ResolveProductTitle, resolveCategoryName: ResolveCategoryName = () => undefined): ReviewTrajectory | null {
-  const session = research.db.prepare("SELECT id FROM sessions WHERE task_id=? AND id=? AND is_delete=0").get(taskId, sessionId);
+  const session = research.db.prepare("SELECT id FROM completed_sessions WHERE task_id=? AND id=?").get(taskId, sessionId);
   if (!session) return null;
   const total = research.db.prepare("SELECT COUNT(*) AS n FROM records WHERE task_id=? AND session_id=? AND kind='trajectory'")
     .get(taskId, sessionId) as { n: number };

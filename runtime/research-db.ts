@@ -133,19 +133,28 @@ export class ResearchDatabase {
       if (!taskFields.includes("deleted_at")) this.db.exec("ALTER TABLE tasks ADD COLUMN deleted_at TEXT");
       if (!taskFields.includes("deletion_reason")) this.db.exec("ALTER TABLE tasks ADD COLUMN deletion_reason TEXT");
       this.db.exec(`CREATE INDEX IF NOT EXISTS tasks_not_deleted ON tasks(is_delete,issued_at);
+        CREATE INDEX IF NOT EXISTS review_tasks_order ON tasks(issued_at DESC,id DESC) WHERE is_delete=0;
+        CREATE INDEX IF NOT EXISTS review_valid_tasks_order ON tasks(issued_at DESC,id DESC) WHERE is_delete=0 AND is_valid=1;
+        CREATE INDEX IF NOT EXISTS sessions_task ON sessions(task_id,started_at,id);
+        CREATE INDEX IF NOT EXISTS tickets_task ON tickets(task_id,expires_at DESC,id DESC,used_at);
+        CREATE INDEX IF NOT EXISTS records_task_session_kind ON records(task_id,session_id,kind,occurred_at);
         UPDATE sessions SET is_delete=1,is_valid=0,validity_reason='deleted' WHERE task_id IN (SELECT id FROM tasks WHERE is_delete=1);
         UPDATE tasks SET is_valid=0,validity_reason='deleted' WHERE is_delete=1;`);
-      // 升级已有有效位时先撤销缺少生命周期证据的旧缓存，避免重验期间误展示。
-      this.db.exec(`UPDATE tasks SET is_valid=0,validated_at=NULL,validity_reason='lifecycle_incomplete'
-        WHERE is_valid=1 AND NOT EXISTS(
-          SELECT 1 FROM records e WHERE e.task_id=tasks.id AND e.kind='collection_completed'
-          AND EXISTS(SELECT 1 FROM records b WHERE b.task_id=tasks.id AND b.kind='collection_started' AND b.session_id=e.session_id)
-          AND NOT EXISTS(SELECT 1 FROM records r WHERE r.task_id=tasks.id AND r.kind='collection_resumed'
+      // 审阅与旧有效位迁移复用生命周期证据，保留旧版普通导航的兼容口径。
+      this.db.exec(`CREATE VIEW IF NOT EXISTS completed_sessions AS
+        SELECT s.* FROM sessions s JOIN tasks t ON t.id=s.task_id
+        WHERE s.is_delete=0 AND t.is_delete=0
+        AND EXISTS(SELECT 1 FROM records b WHERE b.task_id=s.task_id AND b.session_id=s.id AND b.kind='collection_started')
+        AND EXISTS(
+          SELECT 1 FROM records e WHERE e.task_id=s.task_id AND e.session_id=s.id AND e.kind='collection_completed'
+          AND NOT EXISTS(SELECT 1 FROM records r WHERE r.task_id=s.task_id AND r.session_id=s.id AND r.kind='collection_resumed'
             AND json_extract(r.data_json,'$.previousCompletionId')=COALESCE(json_extract(e.data_json,'$.completionId'),e.id)
             AND (json_extract(r.data_json,'$.documentId') IS NOT 'navigation' OR EXISTS(
-              SELECT 1 FROM records a WHERE a.task_id=tasks.id AND a.session_id=e.session_id AND a.kind='trajectory' AND a.occurred_at>=e.occurred_at
+              SELECT 1 FROM records a WHERE a.task_id=s.task_id AND a.session_id=s.id AND a.kind='trajectory' AND a.occurred_at>=e.occurred_at
                 AND COALESCE(json_extract(a.data_json,'$.documentId'),'')!=''
                 AND NOT EXISTS(SELECT 1 FROM json_each(e.data_json,'$.documents') d WHERE json_extract(d.value,'$.documentId')=json_extract(a.data_json,'$.documentId'))))));
+        UPDATE tasks SET is_valid=0,validated_at=NULL,validity_reason='lifecycle_incomplete'
+          WHERE is_valid=1 AND NOT EXISTS(SELECT 1 FROM completed_sessions s WHERE s.task_id=tasks.id);
         UPDATE sessions SET is_valid=0,validated_at=NULL,validity_reason=(SELECT validity_reason FROM tasks WHERE tasks.id=sessions.task_id)
           WHERE is_valid=1 AND EXISTS(SELECT 1 FROM tasks WHERE tasks.id=sessions.task_id AND tasks.is_valid=0);`);
       this.db.exec("COMMIT");

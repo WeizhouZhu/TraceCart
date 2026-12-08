@@ -401,7 +401,9 @@ it("仅人类明确授权可启用页面采集，机器不可开启且插件上�
   expect((await storefront.inject({method:"POST",url:"/api/events",headers:{cookie:humanCookie},payload:{...payload,captureTransport:"human_page"}})).json()).toMatchObject({committed:true,accepted:1});
   const listed=(await control.inject({url:"/api/admin/review/tasks?sampleId=01-",headers:{cookie:adminCookie}})).json();
   expect(listed.tasks.find((t:{id:string})=>t.id===issued.json().taskInstanceId)).toBeUndefined();
-  expect((await control.inject({url:"/api/admin/review/tasks/"+issued.json().taskInstanceId,headers:{cookie:adminCookie}})).json().task).toMatchObject({isValid:false});
+  for (const suffix of ["", "/context", `/sessions/${identity.sessionId}/trajectory`]) {
+    expect((await control.inject({url:`/api/admin/review/tasks/${issued.json().taskInstanceId}${suffix}`,headers:{cookie:adminCookie}})).statusCode).toBe(404);
+  }
 });
 
 
@@ -438,7 +440,7 @@ it("管理员标记无效后仍可审阅详情但退出统计，重验不恢复�
 });
 
 
-it("人类签发无需参与者编号且后台不区分提交者，任务列表可切换未通过状态而统计保持有效集", async () => {
+it("人类签发无需参与者编号，未采集完成的任务不出现在任何样本列表", async () => {
   const before=(await control.inject({url:"/api/admin/summary",headers:{cookie:adminCookie}})).json().totals;
   const issued=await control.inject({method:"POST",url:"/api/admin/task-tickets",headers:{cookie:adminCookie},payload:{label:"human",sourceSubtype:"human.manual",scenarioId:"compare",batchId:"default-human"}});
   expect(issued.statusCode).toBe(201);const id=issued.json().taskInstanceId;
@@ -447,12 +449,12 @@ it("人类签发无需参与者编号且后台不区分提交者，任务列表�
   const db=new DatabaseSync(path.join(directory,"data.sqlite"));
   try {for(const taskId of [id,second.json().taskInstanceId])expect(JSON.parse(String(db.prepare("SELECT data_json FROM tasks WHERE id=?").get(taskId)!.data_json)).subjectId).toBe("human");}finally{db.close();}
   const all=(await control.inject({url:"/api/admin/review/tasks?validation=all&sampleId=01-",headers:{cookie:adminCookie}})).json();
-  expect(all.tasks.find((t:{id:string})=>t.id===id)).toMatchObject({isValid:false,validationState:"unverified"});
+  expect(all.tasks.find((t:{id:string})=>t.id===id)).toBeUndefined();
   const invalid=(await control.inject({url:"/api/admin/review/tasks?validation=invalid&sampleId=01-",headers:{cookie:adminCookie}})).json();
-  expect(invalid.tasks.find((t:{id:string})=>t.id===id)).toBeDefined();expect(invalid.tasks.every((t:{isValid:boolean})=>!t.isValid)).toBe(true);
+  expect(invalid.tasks.find((t:{id:string})=>t.id===id)).toBeUndefined();expect(invalid.tasks.every((t:{isValid:boolean})=>!t.isValid)).toBe(true);
   const valid=(await control.inject({url:"/api/admin/review/tasks?validation=valid",headers:{cookie:adminCookie}})).json();
   expect(valid.tasks.every((t:{isValid:boolean})=>t.isValid)).toBe(true);expect(all.total).toBeGreaterThanOrEqual(invalid.total);
-  expect((await control.inject({url:"/api/admin/review/tasks/"+id,headers:{cookie:adminCookie}})).json().task).toMatchObject({isValid:false,manualInvalidated:false});
+  expect((await control.inject({url:"/api/admin/review/tasks/"+id,headers:{cookie:adminCookie}})).statusCode).toBe(404);
   const summary=(await control.inject({url:"/api/admin/summary",headers:{cookie:adminCookie}})).json();expect(summary.totals).toEqual(before);
 });
 

@@ -8,6 +8,11 @@ import { issueTask } from "../../runtime/task-service";
 import type { TaskVerdict } from "../../contracts/research";
 import { DatabaseSync } from "node:sqlite";
 
+function finishSample(db: ResearchDatabase, taskId: string, sessionId: string, start: string, end = start) {
+  db.record(taskId, sessionId, "collection_started", {}, start);
+  db.record(taskId, sessionId, "collection_completed", {}, end);
+}
+
 describe("authenticated task review projections", () => {
   it("keeps keyboard submissions in the chronology without drawing a false corner click", () => {
     const directory = mkdtempSync(path.join(tmpdir(), "tracecart-review-search-"));
@@ -42,6 +47,7 @@ describe("authenticated task review projections", () => {
         [980,"/api/store/search",["q","category"]],
         [5260,"/api/store/search",["q","sort"]],
       ] as const) db.record(task.id,"search-session","request",{routeTemplate,queryKeys},t(i));
+      finishSample(db, task.id, "search-session", t(0), t(6000));
       const result = getReviewTrajectory(db,task.id,"search-session",() => undefined,(slug) => slug === "wellness" ? "个护健康" : undefined)!;
       expect(result.pages.map((page) => page.label)).toEqual(["首页","分类浏览 · 个护健康","关键词搜索","关键词搜索","关键词搜索"]);
       expect(result.search).toEqual({inputEvents:1,suggestionRequests:1,confirmedSubmissions:2,keywordRequests:2});
@@ -63,6 +69,10 @@ describe("authenticated task review projections", () => {
       db.upsertSession({ sessionId: "s1", collectionTaskId: task.id, startedAt: "2026-01-01T00:00:00Z" });
       expect(db.db.prepare("SELECT sample_id FROM sessions WHERE id='s1'").get()?.sample_id).toBe("05-0001");
       db.upsertSession({ sessionId: "s2", collectionTaskId: task.id, startedAt: "2026-01-02T00:00:00Z" });
+      finishSample(db, task.id, "s1", "2026-01-01T00:00:00Z");
+      expect(listReviewTasks(db, { sampleId: "05-0001-S02" }, ["recovery_stock"]).total).toBe(0);
+      expect(getReviewDetail(db, task.id)?.sessions.map(s => s.sampleId)).toEqual(["05-0001"]);
+      finishSample(db, task.id, "s2", "2026-01-02T00:00:00Z");
       expect(listReviewTasks(db, { sampleId: "05-0001-S02" }, ["recovery_stock"]).tasks[0]).toMatchObject({ sampleId: "05-0001", taskNumber: "05-0001" });
       expect(getReviewDetail(db, task.id)?.sessions.map(s => s.sampleId)).toEqual(["05-0001", "05-0001-S02"]);
       expect(() => db.db.prepare("UPDATE sessions SET sample_id='05-0001' WHERE id='s2'").run()).toThrow();
@@ -89,18 +99,21 @@ describe("authenticated task review projections", () => {
     let db = new ResearchDatabase(file);
     try {
       expect(db.db.prepare("SELECT scenario_id,task_version,task_sequence,data_json FROM tasks WHERE id=?").get(task.id)).toMatchObject({ scenario_id: "compare", task_version: 3, task_sequence: 1, data_json: frozen });
-      expect(getReviewDetail(db, task.id)?.task).toMatchObject({ taskRevision: 3, taskNumber: "01-0001", collectedAt: null });
+      expect(db.db.prepare("SELECT task_version,sample_id FROM tasks WHERE id=?").get(task.id)).toMatchObject({ task_version: 3, sample_id: "01-0001" });
+      expect(getReviewDetail(db, task.id)).toBeNull();
       const added = issueTask({ label: "human", sourceSubtype: "human.manual", scenarioId: "compare", batchId: "new", subjectId: "fixture" });
       db.issue({ ...added, issuedAt: "2020-01-01T00:00:00Z" }, "second-ticket", "2030-01-01T00:00:00Z");
+      db.claim("second-ticket", { sessionId: "migrated", startedAt: added.issuedAt });
+      finishSample(db, added.id, "migrated", added.issuedAt);
       expect(getReviewDetail(db, added.id)?.task.taskNumber).toBe("01-0002");
-      expect(getReviewDetail(db, task.id)?.task.taskNumber).toBe("01-0001");
+      expect(db.db.prepare("SELECT sample_id FROM tasks WHERE id=?").get(task.id)?.sample_id).toBe("01-0001");
       expect(listReviewTasks(db, { source: "human", page: "999" }, ["compare"]).tasks[0].taskNumber).toBe("01-0002");
       // 同一任务重签多张票据不会重复出现在列表。
       db.db.prepare("INSERT INTO tickets(id,task_id,token_digest,expires_at) VALUES(?,?,?,?)").run("extra", added.id, "extra-digest", "2031-01-01T00:00:00Z");
       expect(listReviewTasks(db, { source: "human" }, ["compare"]).total).toBe(1);
       db.close(); db = new ResearchDatabase(file);
       expect(db.db.prepare("SELECT data_json FROM tasks WHERE id=?").get(task.id)?.data_json).toBe(frozen);
-      expect(getReviewDetail(db, task.id)?.task.taskNumber).toBe("01-0001");
+      expect(db.db.prepare("SELECT sample_id FROM tasks WHERE id=?").get(task.id)?.sample_id).toBe("01-0001");
     } finally { db.close(); rmSync(directory, { recursive: true, force: true }); }
   });
 
@@ -111,8 +124,10 @@ describe("authenticated task review projections", () => {
       for (let i = 0; i < 21; i++) {
         const task = issueTask({ label: "script", sourceSubtype: "script.playwright", scenarioId: "purchase", batchId: "pages" });
         db.issue(task, `ticket-${i}`, "2030-01-01T00:00:00Z");
+        const startedAt = "2026-01-01T00:00:00Z";
+        db.claim(`ticket-${i}`, { sessionId: `fixture-${i}`, startedAt }, startedAt);
+        finishSample(db, task.id, `fixture-${i}`, startedAt);
         if (i === 0) {
-          db.claim("ticket-0", { sessionId: "fixture", startedAt: "2026-01-01T00:00:00Z" }, "2026-01-01T00:00:00Z");
           expect(getReviewDetail(db, task.id)?.task).toMatchObject({ taskNumber: "02-0001", collectedAt: "2026-01-01T00:00:00Z" });
         }
       }
@@ -123,7 +138,7 @@ describe("authenticated task review projections", () => {
       for (const [scenarioId, prefix] of [["coupon", "03"], ["recovery_network", "04"], ["recovery_stock", "05"]] as const) {
         const task = issueTask({ label: "script", sourceSubtype: "script.playwright", scenarioId, batchId: "five-types" });
         db.issue(task, scenarioId, "2030-01-01T00:00:00Z");
-        expect(getReviewDetail(db, task.id)?.task.taskNumber).toBe(`${prefix}-0001`);
+        expect(db.db.prepare("SELECT sample_id FROM tasks WHERE id=?").get(task.id)?.sample_id).toBe(`${prefix}-0001`);
       }
     } finally { db.close(); rmSync(directory, { recursive: true, force: true }); }
   });
@@ -150,6 +165,7 @@ describe("authenticated task review projections", () => {
         }, time(5));
       }
 
+      finishSample(db, task.id, "session", time(0), time(6));
       expect(listReviewTasks(db, { source: "human", q: "TEST-BATCH" }, ["compare", "purchase"]).tasks.map((entry) => entry.id)).toEqual([task.id]);
       expect(getReviewTrajectory(db, other.id, "session", () => undefined)).toBeNull();
       const detail = getReviewDetail(db, task.id);
@@ -206,8 +222,14 @@ it("旧HTTP误撤销可复算为有效，重启不撤销；实际新文档仍使
   db.record(task.id,"s","collection_started",{});db.record(task.id,"s","trajectory",{documentId:"one"});db.record(task.id,"s","collection_completed",{completionId:"end",documents:[{documentId:"one"}]});
   db.record(task.id,"s","collection_resumed",{previousCompletionId:"end",documentId:"navigation"});db.saveVerdict(v);
   expect(db.db.prepare("SELECT is_valid FROM tasks WHERE id=?").get(task.id)?.is_valid).toBe(1);
+  expect(getReviewDetail(db,task.id)?.sessions).toHaveLength(1);
   db.record(task.id,"s","post_collection_request",{});expect(db.db.prepare("SELECT is_valid FROM tasks WHERE id=?").get(task.id)?.is_valid).toBe(1);
   db.close();db=new ResearchDatabase(file);expect(db.db.prepare("SELECT is_valid FROM tasks WHERE id=?").get(task.id)?.is_valid).toBe(1);
   db.record(task.id,"s","trajectory",{documentId:"two"});db.saveVerdict(v);expect(db.db.prepare("SELECT is_valid FROM tasks WHERE id=?").get(task.id)?.is_valid).toBe(0);
+  expect(listReviewTasks(db,{validation:"all"},["compare"]).total).toBe(0);
+  expect(getReviewDetail(db,task.id)).toBeNull();
+  expect(getReviewTrajectory(db,task.id,"s",() => undefined)).toBeNull();
+  db.record(task.id,"s","collection_completed",{completionId:"end-2",documents:[{documentId:"one"},{documentId:"two"}]});
+  expect(listReviewTasks(db,{validation:"invalid"},["compare"]).total).toBe(1);
  }finally{db.close();rmSync(directory,{recursive:true,force:true});}
 });

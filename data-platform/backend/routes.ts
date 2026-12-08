@@ -11,7 +11,7 @@ import type { TaskInstance } from "../../contracts/task";
 import type { ScenarioSummary } from "../../contracts/review";
 import { createParquetExport } from "./export";
 import { normalizeBrowserSnapshot, normalizeTelemetryBatch } from "./telemetry";
-import { requestWindowSql, canonicalReviewScenario, getReviewDetail, getReviewTrajectory, listReviewTasks, type ReviewQueryStore, type ResolveCategoryName, type ResolveProductTitle } from "./admin-review";
+import { requestWindowBounds, canonicalReviewScenario, getReviewDetail, getReviewTrajectory, listReviewTasks, type ReviewQueryStore, type ResolveCategoryName, type ResolveProductTitle } from "./admin-review";
 import { REVIEW_DIMENSIONS, reviewAgentContext } from "./context-review";
 
 /** 仅暴露采集/展示需要的存储能力；数据库连接仍由统一运行入口管理。 */
@@ -65,51 +65,68 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
     } : {}), ...(session.humanCapture ? { captureTransport: "human_page" } : {}) });
   });
 
-  routes.get("/api/admin/summary", { preHandler: requireAdmin }, async () => research.collection.transaction(() => {
-    const validRows = research.collection.db.prepare("SELECT id,task_id,data_json FROM sessions WHERE is_valid=1 AND is_delete=0").all();
-    const currentSessions = validRows.map(row => JSON.parse(String(row.data_json)) as StoredSession);
-    const counts = Object.fromEntries(research.collection.db.prepare(`SELECT CASE WHEN r.kind='post_collection_request' THEN 'request' ELSE r.kind END AS kind,COUNT(*) AS n FROM records r JOIN sessions s ON s.id=r.session_id WHERE s.is_valid=1 AND s.is_delete=0
-      AND (r.kind NOT IN ('request','post_collection_request') OR (${requestWindowSql('r')})) GROUP BY 1`).all().map(row => [String(row.kind),Number(row.n)]));
-    const requestCounts=new Map(research.collection.db.prepare(`SELECT r.session_id,COUNT(*) AS n FROM records r JOIN sessions s ON s.id=r.session_id WHERE s.is_valid=1 AND s.is_delete=0 AND r.kind IN ('request','post_collection_request') AND (${requestWindowSql('r')}) GROUP BY r.session_id`).all().map(row=>[String(row.session_id),Number(row.n)]));
-    for(const session of currentSessions)session.requestCount=requestCounts.get(session.sessionId) ?? 0;
+  routes.get("/api/admin/summary", { preHandler: requireAdmin }, async (_request, reply) => {
+    const { start, end } = requestWindowBounds("s.task_id", "s.id");
+    // 每个会话只计算一次请求窗口。其余计数从索引读取，单条 SQL 保证统计时点一致。
+    const rows = research.collection.db.prepare(`WITH windows AS MATERIALIZED (
+      SELECT s.id,s.task_id,s.sample_id,s.data_json,${start} AS start_at,${end} AS end_at
+      FROM completed_sessions s WHERE s.is_valid=1
+    )
+    SELECT w.sample_id,w.data_json,t.data_json AS task,
+      (SELECT COUNT(*) FROM records r WHERE r.task_id=w.task_id AND r.session_id=w.id
+        AND r.kind IN ('request','post_collection_request') AND r.occurred_at>=w.start_at
+        AND COALESCE(json_extract(r.data_json,'$.appReceivedAt'),r.occurred_at)<=w.end_at) AS requests,
+      (SELECT COUNT(*) FROM records r WHERE r.task_id=w.task_id AND r.session_id=w.id AND r.kind='trajectory') AS trajectories,
+      (SELECT COUNT(*) FROM records r WHERE r.task_id=w.task_id AND r.session_id=w.id AND r.kind='browser_snapshot') AS snapshots,
+      (SELECT COUNT(*) FROM records r WHERE r.task_id=w.task_id AND r.session_id=w.id AND r.kind='telemetry_batch') AS batches
+    FROM windows w JOIN tasks t ON t.id=w.task_id`).all();
+    const currentSessions = rows.map(row => ({
+      ...JSON.parse(String(row.data_json)) as StoredSession,
+      requestCount: Number(row.requests), sampleId: String(row.sample_id),
+      scenarioId: canonicalReviewScenario(JSON.parse(String(row.task))),
+    }));
+    const counts = { requests: 0, trajectories: 0, snapshots: 0, batches: 0 };
+    for (const row of rows) {
+      counts.requests += Number(row.requests);
+      counts.trajectories += Number(row.trajectories);
+      counts.snapshots += Number(row.snapshots);
+      counts.batches += Number(row.batches);
+    }
     const labels = { unlabeled: 0, human: 0, script: 0, ai: 0 };
     const subtypes: Record<string, number> = {};
     // 联合分布来自同一有效会话及其可信任务，不能由两个边际总数推算。
     const subtypeTasks: Record<string, Record<string, number>> = {};
     const taskTypes: Record<string, number> = { compare: 0, purchase: 0, coupon: 0, recovery_network: 0, recovery_stock: 0 };
-    const taskInfo = new Map(research.collection.db.prepare("SELECT s.id,s.sample_id AS sampleId,t.data_json AS task FROM sessions s JOIN tasks t ON t.id=s.task_id").all()
-      .map(row => [String(row.id), { sampleId: String(row.sampleId), scenarioId: canonicalReviewScenario(JSON.parse(String(row.task))) }]));
     for (const session of currentSessions) {
       labels[session.label ?? "unlabeled"] += 1;
       const subtype = session.sourceSubtype ?? (session.label ? `${session.label}.legacy_unspecified` : "unlabeled");
       subtypes[subtype] = (subtypes[subtype] ?? 0) + 1;
-      const taskType = taskInfo.get(session.sessionId)?.scenarioId ?? "unspecified";
+      const taskType = session.scenarioId;
       taskTypes[taskType] = (taskTypes[taskType] ?? 0) + 1;
       const tasks = subtypeTasks[subtype] ??= {compare:0,purchase:0,coupon:0,recovery_network:0,recovery_stock:0};
       tasks[taskType] = (tasks[taskType] ?? 0) + 1;
     }
     const dates = currentSessions.flatMap((session) => [session.startedAt, session.endedAt]).filter(Boolean).sort();
-    return {
+    return reply.header("Cache-Control", "no-store").send({
       generatedAt: now(),
       totals: {
-        sessions: currentSessions.length, requests: counts.request ?? 0, trajectories: counts.trajectory ?? 0,
-        browserSnapshots: counts.browser_snapshot ?? 0, telemetryBatches: counts.telemetry_batch ?? 0,
+        sessions: currentSessions.length, requests: counts.requests, trajectories: counts.trajectories,
+        browserSnapshots: counts.snapshots, telemetryBatches: counts.batches,
         labeledSessions: currentSessions.length, unlabeledSessions: 0,
       },
       database: "collection",
       labels, subtypes, subtypeTasks, taskTypes, timeRange: { first: dates[0] ?? null, last: dates.at(-1) ?? null },
       recentSessions: currentSessions.slice().sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 50).map((session) => ({
         sessionId: session.sessionId, label: session.label, sourceSubtype: session.sourceSubtype ?? null,
-        sampleId: taskInfo.get(session.sessionId)?.sampleId ?? null,
-        taskType: taskInfo.get(session.sessionId)?.scenarioId ?? "unspecified", scenarioId: taskInfo.get(session.sessionId)?.scenarioId ?? "unspecified", experimentId: session.experimentId ?? null,
+        sampleId: session.sampleId, taskType: session.scenarioId, scenarioId: session.scenarioId, experimentId: session.experimentId ?? null,
         nickname: session.nickname ?? null, startedAt: session.startedAt, endedAt: session.endedAt,
         requestCount: session.requestCount, trajectoryCount: session.trajectoryCount,
       })),
-    };
-  }));
+    });
+  });
   routes.post("/api/admin/export", { preHandler: requireAdmin }, async () => {
     const {records,taskRows,exportSessions,verdictRows} = research.collection.transaction(() => {
-    const validSessions = research.collection.db.prepare("SELECT id,sample_id,data_json FROM sessions WHERE is_valid=1 AND is_delete=0").all();
+    const validSessions = research.collection.db.prepare("SELECT id,sample_id,data_json FROM completed_sessions WHERE is_valid=1").all();
     const sessionIds = new Set(validSessions.map(row => String(row.id)));
     const records = research.collection.allRecords().filter(row => sessionIds.has(row.sessionId));
     const taskIds = new Set(validSessions.map(row => JSON.parse(String(row.data_json)).collectionTaskId));
@@ -230,11 +247,9 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
   routes.get("/api/admin/review/samples/:sampleId", { preHandler: requireAdmin }, async (request, reply) => {
     const { sampleId } = request.params as { sampleId: string };
     if (!sampleId || sampleId.length > 80) return reply.code(400).send({ message: "样本编号无效" });
-    const session = research.collection.db.prepare("SELECT id AS sessionId,task_id AS taskId,sample_id AS sampleId FROM sessions WHERE sample_id=? AND is_valid=1 AND is_delete=0").get(sampleId);
-    if (session) return reply.header("Cache-Control", "no-store").send({ ...session, collected: true });
-    const task = research.collection.db.prepare("SELECT id AS taskId,sample_id AS sampleId FROM tasks WHERE sample_id=? AND is_valid=1 AND is_delete=0").get(sampleId);
-    if (!task) return reply.code(404).send({ message: "样本编号不存在" });
-    return reply.header("Cache-Control", "no-store").send({ ...task, sessionId: null, collected: false });
+    const session = research.collection.db.prepare("SELECT id AS sessionId,task_id AS taskId,sample_id AS sampleId FROM completed_sessions WHERE sample_id=? AND is_valid=1").get(sampleId);
+    if (!session) return reply.code(404).send({ message: "样本编号不存在" });
+    return reply.header("Cache-Control", "no-store").send({ ...session, collected: true });
   });
   routes.post("/api/admin/review/tasks/:id/delete", { preHandler: requireAdmin }, async (request, reply) => {
     const {id} = request.params as {id:string};
@@ -255,7 +270,6 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
   });
   routes.get("/api/admin/review/tasks/:id", { preHandler: requireAdmin }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    if (!research.collection.getTask(id)) return reply.code(404).send({ message: "样本不存在" });
     const detail = getReviewDetail(research.collection, id);
     if (!detail) return reply.code(404).send({ message: "任务不存在" });
     return reply.header("Cache-Control", "no-store").send(detail);
@@ -263,8 +277,10 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
   routes.get("/api/admin/review/tasks/:id/context", { preHandler: requireAdmin }, async (request, reply) => {
     const { id } = request.params as { id: string };
     if (!/^[a-f0-9-]{36}$/i.test(id)) return reply.code(400).send({ message: "任务ID无效" });
-    if (!research.collection.getTask(id)) return reply.code(404).send({ message: "样本不存在" });
-    const rows = research.collection.records(id);
+    const rows = research.collection.db.prepare(`SELECT r.kind,r.session_id,r.data_json FROM completed_sessions s
+      CROSS JOIN records r ON r.task_id=s.task_id AND r.session_id=s.id
+      WHERE s.task_id=? AND r.kind IN ('agent_context_archive','agent_context_chunk') ORDER BY r.occurred_at,r.id`)
+      .all(id).map(row => ({ kind: row.kind, sessionId: row.session_id, data: JSON.parse(String(row.data_json)) }));
     const archive = rows.filter(row => row.kind === "agent_context_archive").at(-1);
     if (!archive) return reply.code(404).send({ message: "没有完整上下文归档" });
     const chunks = rows.filter(row => row.kind === "agent_context_chunk" && row.sessionId === archive.sessionId
@@ -279,8 +295,6 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
   });
   routes.get("/api/admin/review/tasks/:id/sessions/:sessionId/trajectory", { preHandler: requireAdmin }, async (request, reply) => {
     const { id, sessionId } = request.params as { id: string; sessionId: string };
-    if (!research.collection.getTask(id)) return reply.code(404).send({message:"样本不存在"});
-    if (!research.collection.db.prepare("SELECT 1 FROM sessions WHERE id=? AND task_id=? AND is_delete=0").get(sessionId,id)) return reply.code(404).send({ message: "没有有效样本" });
     const trajectory = getReviewTrajectory(research.collection, id, sessionId, resolveProductTitle, deps.resolveCategoryName);
     if (!trajectory) return reply.code(404).send({ message: "任务中没有该会话" });
     return reply.header("Cache-Control", "no-store").send(trajectory);

@@ -98,9 +98,11 @@ export function AdminPage() {
   const [auth, setAuth] = useState<"checking" | "guest" | "ready">("checking");
   const [tab, setTab] = useState<"review" | "data">("review");
   const [summary, setSummary] = useState<Summary | null>(null);
+  const [summaryError, setSummaryError] = useState("");
   const [scripts, setScripts] = useState<ScenarioSummary[]>([]);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [refresh, setRefresh] = useState(0);
 
   const [collectionVersion, setCollectionVersion] = useState<CollectionVersion | null>(null);
 
@@ -126,30 +128,42 @@ export function AdminPage() {
     }
   }
 
-  async function load() {
-    setBusy(true);
-    try {
-      const [nextSummary, nextScripts, nextVersion] = await Promise.all([
-        jsonRequest<Summary>("/api/admin/summary"),
-        jsonRequest<ScenarioSummary[]>("/api/admin/review/scenarios"),
-        jsonRequest<CollectionVersion>(versionUrl),
-      ]);
-      setSummary(nextSummary);
-      setCollectionVersion(nextVersion);
-      setScripts(nextScripts);
-      setMessage("");
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "加载失败");
-    } finally {
-      setBusy(false);
-    }
-  }
   useEffect(() => {
     document.title = "采集管理 - TraceCart";
-    void jsonRequest<{ authenticated: boolean }>("/api/admin/session")
-      .then(() => { setAuth("ready"); void load() })
-      .catch(() => setAuth("guest"));
+    const controller = new AbortController();
+    void jsonRequest<{ authenticated: boolean }>("/api/admin/session", { signal: controller.signal })
+      .then(() => setAuth("ready"))
+      .catch(() => { if (!controller.signal.aborted) setAuth("guest"); });
+    return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    if (auth !== "ready") return;
+    const controller = new AbortController();
+    const reportError = (error: unknown) => {
+      if (!controller.signal.aborted) setMessage(error instanceof Error ? error.message : "加载失败");
+    };
+    void jsonRequest<ScenarioSummary[]>("/api/admin/review/scenarios", { signal: controller.signal })
+      .then(setScripts).catch(reportError);
+    void jsonRequest<CollectionVersion>(versionUrl, { signal: controller.signal })
+      .then(next => {
+        if (!controller.signal.aborted) {
+          setCollectionVersion(current => current && current.revision > next.revision ? current : next);
+        }
+      }).catch(reportError);
+    return () => controller.abort();
+  }, [auth, refresh]);
+
+  useEffect(() => {
+    if (auth !== "ready" || tab !== "data") return;
+    const controller = new AbortController();
+    setSummary(null);
+    setSummaryError("");
+    void jsonRequest<Summary>("/api/admin/summary", { signal: controller.signal })
+      .then(setSummary)
+      .catch(error => { if (!controller.signal.aborted) setSummaryError(error instanceof Error ? error.message : "统计数据加载失败"); });
+    return () => controller.abort();
+  }, [auth, tab, refresh]);
   async function createExport() {
     setBusy(true);
     try {
@@ -173,14 +187,18 @@ export function AdminPage() {
   async function logout() {
     await jsonRequest("/api/admin/logout", { method: "POST", body: "{}" }).catch(() => undefined);
     setAuth("guest");
+    setTab("review");
+    setSummary(null);
+    setCollectionVersion(null);
+    setMessage("");
   }
   if (auth === "checking") return <OpsFrame><div className="ops-loading"><LoaderCircle className="spin" />正在验证管理会话</div></OpsFrame>;
-  if (auth === "guest") return <AdminLogin onSuccess={() => { setAuth("ready"); void load() }} />;
+  if (auth === "guest") return <AdminLogin onSuccess={() => setAuth("ready")} />;
 
   return (
     <OpsFrame>
       <header className="ops-topbar">
-        <div><p className="ops-kicker">数据工作台</p><h1>采集数据中心</h1><p>查看任务进度与采集记录，统计和导出仅包含有效样本。</p></div>
+        <div><p className="ops-kicker">数据工作台</p><h1>采集数据中心</h1><p>查看已完成采集的样本，统计和导出仅包含有效样本。</p></div>
         <div className="ops-actions">
           <div className="ops-version" role="group" aria-label="全局采集版本">
             <button type="button" aria-label="回退一个采集版本" title="回退一个采集版本"
@@ -194,7 +212,7 @@ export function AdminPage() {
               disabled={busy || !collectionVersion || collectionVersion.version >= 2147483647}
               onClick={() => void changeVersion(1)}>+</button>
           </div>
-          <button onClick={() => void load()} disabled={busy}><RefreshCw className={busy ? "spin" : ""} />刷新</button>
+          <button onClick={() => { setMessage(""); setRefresh(n => n + 1); }} disabled={busy}><RefreshCw />刷新</button>
           <button onClick={() => void logout()}><LogOut />退出</button>
         </div>
       </header>
@@ -203,8 +221,8 @@ export function AdminPage() {
         <button className={tab === "data" ? "active" : ""} aria-pressed={tab === "data"} onClick={() => setTab("data")}><Database />数据总览与导出</button>
       </nav>
       {message && <div className="ops-notice"><Check />{message}</div>}
-      {tab === "review" && <TaskReviewPanel scripts={scripts} initialTaskId="" onDataChanged={() => void load()} />}
-      {tab === "data" && <DataPanel summary={summary} busy={busy} onExport={createExport} />}
+      {tab === "review" && <TaskReviewPanel scripts={scripts} initialTaskId="" refresh={refresh} />}
+      {tab === "data" && (summaryError ? <div className="ops-error" role="alert">{summaryError}</div> : <DataPanel summary={summary} busy={busy} onExport={createExport} />)}
     </OpsFrame>
   );
 }

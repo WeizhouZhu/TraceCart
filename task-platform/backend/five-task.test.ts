@@ -133,7 +133,8 @@ describe("五任务成功契约", () => {
     const data = fixture(task); data.order("target", task.targetProductId, 1, { couponId: largest.id, discount: Math.min(1000, maximum) }); data.pay("target");
     expect(verify(task, data.rows)).toMatchObject({ status: "passed", qualityPassed: true });
     const wrong = fixture(task); wrong.order("target"); wrong.pay("target");
-    wrong.order("other", "alpha-2", 1, { couponId: largest.id, discount: Math.min(1000, maximum) }); wrong.pay("other");
+    const otherProduct = products.find(product => product.categoryId === "alpha" && product.id !== task.targetProductId)!;
+    wrong.order("other", otherProduct.id, 1, { couponId: largest.id, discount: Math.min(1000, maximum) }); wrong.pay("other");
     expect(business(task, wrong.rows).checks.target_with_max_coupon_paid).toBe(false);
   });
 

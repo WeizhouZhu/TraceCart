@@ -80,7 +80,7 @@ const messageOf = (error: unknown) => error instanceof Error ? error.message : "
 
 const scenarioOrder = ["compare", "purchase", "coupon", "recovery_network", "recovery_stock"];
 
-export function TaskReviewPanel({ scripts, initialTaskId, onDataChanged }: { scripts: ScenarioSummary[]; initialTaskId: string; onDataChanged?: () => void }) {
+export function TaskReviewPanel({ scripts, initialTaskId, refresh }: { scripts: ScenarioSummary[]; initialTaskId: string; refresh: number }) {
   const [source, setSource] = useState("");
   const [validation, setValidation] = useState<"valid"|"all">("valid");
   const [scenario, setScenario] = useState("");
@@ -105,7 +105,7 @@ export function TaskReviewPanel({ scripts, initialTaskId, onDataChanged }: { scr
         setListState("ready");
       }).catch(error => { if (!controller.signal.aborted) setListState(messageOf(error)); });
     return () => controller.abort();
-  }, [source, scenario, validation, sampleQuery, page, reload]);
+  }, [source, scenario, validation, sampleQuery, page, reload, refresh]);
   return <section className="ops-panel review-panel">
     <section className="ops-card review-scenario-card">
       <div className="ops-card-head"><div><h2>任务剧本</h2><p className="ops-muted">五种目标，统一以业务结果判定是否完成。</p></div><span className="review-count">5 类任务</span></div>
@@ -116,7 +116,7 @@ export function TaskReviewPanel({ scripts, initialTaskId, onDataChanged }: { scr
     </section>
     <div className="review-workspace">
       <section className="ops-card review-task-list">
-        <div className="ops-card-head"><div><h2>已签发任务</h2></div>
+        <div className="ops-card-head"><div><h2>已完成采集的样本</h2></div>
           <button type="button" className="ops-secondary compact" onClick={() => setReload(n => n + 1)}><RefreshCw />刷新</button></div>
         <div className="review-filters">
           <label>来源<select value={source} onChange={event => { setSource(event.target.value); setPage(1); }}>
@@ -126,7 +126,7 @@ export function TaskReviewPanel({ scripts, initialTaskId, onDataChanged }: { scr
             <option value="">全部剧本</option>{scenarioOrder.map(id => <option key={id} value={id}>{scenarioName(id)}</option>)}
           </select></label>
         </div>
-        <div className="review-validation-filter"><label><input type="checkbox" role="switch" checked={validation === "all"} onChange={e => {setValidation(e.target.checked ? "all" : "valid");setPage(1);setTaskId("");}} />显示未通过/未校验</label></div>
+        <div className="review-validation-filter"><label><input type="checkbox" role="switch" checked={validation === "all"} onChange={e => {setValidation(e.target.checked ? "all" : "valid");setPage(1);setTaskId("");}} />包括已采集但未通过或未校验的样本</label></div>
         <div className="review-sample-search"><label>样本编号<input aria-label="搜索样本编号" value={sampleSearch} placeholder="例如 05-0008" onChange={e => setSampleSearch(e.target.value)} onKeyDown={e => { if (e.key === "Enter") { setSampleQuery(sampleSearch.trim()); setPage(1); } }} /></label><button type="button" className="ops-secondary compact" onClick={() => { setSampleQuery(sampleSearch.trim()); setPage(1); }}>搜索</button>{sampleQuery && <button type="button" className="ops-secondary compact" onClick={() => { setSampleSearch("");setSampleQuery("");setPage(1); }}>清除</button>}</div>
         <div className="review-list-scroll">
           {listState === "loading" ? <p role="status" className="review-list-placeholder">正在加载任务…</p> : listState !== "ready" ? <div className="ops-error" role="alert">{listState}</div> : !tasks.length ? <p className="ops-muted review-list-placeholder">没有符合条件的任务。</p> :
@@ -137,13 +137,13 @@ export function TaskReviewPanel({ scripts, initialTaskId, onDataChanged }: { scr
               <button type="button" className="ops-secondary compact" aria-pressed={taskId === task.id} aria-label={`查看任务 ${task.sampleId ?? task.taskNumber}`} onClick={() => setTaskId(task.id)}>查看</button>
             </li>)}</ul>}
         </div>
-        <nav className="review-pagination" aria-label="已签发任务分页">
+        <nav className="review-pagination" aria-label="样本分页">
           <button type="button" className="ops-secondary compact" disabled={page === 1 || listState === "loading"} onClick={() => setPage(page - 1)}>上一页</button>
           <span>共 {total} 条 · 第 {page} / {Math.max(1, pageCount)} 页</span>
           <button type="button" className="ops-secondary compact" disabled={!hasMore || listState === "loading"} onClick={() => setPage(page + 1)}>下一页</button>
         </nav>
       </section>
-      {taskId ? <TaskReviewDetail key={taskId} taskId={taskId} onVerified={() => {setReload(n => n + 1);onDataChanged?.();}} onInvalidated={() => {setReload(n => n + 1);onDataChanged?.();}} onDeleted={() => {setTaskId("");setReload(n => n + 1);onDataChanged?.();}} /> :
+      {taskId ? <TaskReviewDetail key={taskId} taskId={taskId} listRefresh={refresh} onVerified={() => setReload(n => n + 1)} onInvalidated={() => setReload(n => n + 1)} onDeleted={() => {setTaskId("");setReload(n => n + 1);}} /> :
         <section className="ops-card review-detail review-empty"><ClipboardCheck /><h3>选择一项任务</h3><p>查看任务完成情况、记录质量、会话轨迹与上下文审查。</p></section>}
     </div>
   </section>;
@@ -158,7 +158,7 @@ function CheckList({ checks }: { checks: Record<string, boolean | null> }) {
   ))}</ul>;
 }
 
-function TaskReviewDetail({ taskId, onVerified, onInvalidated, onDeleted }: { taskId: string; onVerified: () => void; onInvalidated: () => void; onDeleted: () => void }) {
+function TaskReviewDetail({ taskId, listRefresh, onVerified, onInvalidated, onDeleted }: { taskId: string; listRefresh: number; onVerified: () => void; onInvalidated: () => void; onDeleted: () => void }) {
   const [detail, setDetail] = useState<ReviewDetail | null>(null);
   const [verdict, setVerdict] = useState<ReviewVerdict | null>(null);
   const [sessionId, setSessionId] = useState("");
@@ -173,9 +173,15 @@ function TaskReviewDetail({ taskId, onVerified, onInvalidated, onDeleted }: { ta
         setDetail(result);
         setVerdict(result.task.verdict);
         setSessionId((current) => result.sessions.some((session) => session.id === current) ? current : "");
-      }).catch((error) => { if (!controller.signal.aborted) setMessage(messageOf(error)); });
+      }).catch((error) => {
+        if (controller.signal.aborted) return;
+        setDetail(null);
+        setVerdict(null);
+        setSessionId("");
+        setMessage(messageOf(error));
+      });
     return () => controller.abort();
-  }, [endpoint, refresh]);
+  }, [endpoint, refresh, listRefresh]);
 
   // 仅沿用既有校验接口展示权威结果，前端不自行判定成功。
   async function verify() {
