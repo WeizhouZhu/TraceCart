@@ -181,9 +181,12 @@ export class ResearchDatabase {
   }
 
   issue(task: TaskInstance, tokenDigest: string, expiresAt: string) {
-    const ticketId = randomUUID();
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.issueBatch([{ task, tokenDigest }], expiresAt)[0];
+  }
+
+  issueBatch(entries: readonly { task: TaskInstance; tokenDigest: string }[], expiresAt: string) {
+    return this.transaction(() => entries.map(({ task, tokenDigest }) => {
+      const ticketId = randomUUID();
       const serial = Number(this.db.prepare(`INSERT INTO sample_counters(scenario_id,last_sequence) VALUES(?,1)
         ON CONFLICT(scenario_id) DO UPDATE SET last_sequence=last_sequence+1 RETURNING last_sequence`).get(task.scenarioId)!.last_sequence);
       const prefix: Record<string, string> = { compare: "01", purchase: "02", coupon: "03", recovery_network: "04", recovery_stock: "05" };
@@ -192,12 +195,8 @@ export class ResearchDatabase {
         .run(task.id, task.batchId, task.label, task.sourceSubtype, task.scenarioId, task.issuedAt, JSON.stringify(task), numericTaskRevision(task.taskVersion), serial, sampleId);
       this.db.prepare("INSERT INTO tickets(id,task_id,token_digest,expires_at) VALUES(?,?,?,?)")
         .run(ticketId, task.id, tokenDigest, expiresAt);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-    return ticketId;
+      return ticketId;
+    }));
   }
 
   taskForTicketDigest(tokenDigest: string) {

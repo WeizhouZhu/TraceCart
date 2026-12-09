@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { StoredSession, TraceRequest } from "../../contracts/runtime";
 import type { ResearchRecord, TaskVerdict } from "../../contracts/research";
-import type { TaskInstance, RecoveryFault } from "../../contracts/task";
+import { MAX_TASK_TICKET_COUNT, type TaskInstance, type RecoveryFault, type TaskTicket } from "../../contracts/task";
 import { isScenarioId, publicTask, taskGoal, TaskInputError, type createTaskDefinitions } from "./scenarios";
 import {
   normalizeDisplayName, normalizeIdentifier, resolveSourceSubtype,
@@ -22,7 +22,7 @@ export interface ApiKeyRecord {
 /** 任务平台只依赖此存储契约，不接触 SQLite 连接或其他平台实现。 */
 export interface TaskRepositoryPort {
   transaction<T>(write: () => T): T;
-  issue(task: TaskInstance, tokenDigest: string, expiresAt: string): unknown;
+  issueBatch(entries: readonly { task: TaskInstance; tokenDigest: string }[], expiresAt: string): unknown;
   taskForTicketDigest(tokenDigest: string): TaskInstance | null;
   claim(tokenDigest: string, session: StoredSession): TaskInstance | null;
   getTask(id: string): TaskInstance | null;
@@ -72,11 +72,16 @@ export function registerTaskRoutes(routes: FastifyInstance, deps: TaskRouteDepen
     sessionCookieOptions, retry, now, ensureCommerceSession, taskForSession,
     sanitizeActorMetadata,
   } = deps;
-  function issueResearchTicket(request: FastifyRequest, task: TaskInstance) {
-    const token = randomBytes(32).toString("base64url");
+  function issueResearchTickets(request: FastifyRequest, tasks: TaskInstance[]): TaskTicket[] {
+    const origin = publicOrigin(request);
     const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
-    research.collection.issue(task, secretDigest(token, cookieSecret), expiresAt);
-    return { taskInstanceId: task.id, expiresAt, url: `${publicOrigin(request)}/c#${token}`, task: publicTask(task), goal: taskGoal(task) };
+    const entries = tasks.map(task => {
+      const token = randomBytes(32).toString("base64url");
+      const ticket = { taskInstanceId: task.id, expiresAt, url: `${origin}/c#${token}`, task: publicTask(task), goal: taskGoal(task) };
+      return { task, tokenDigest: secretDigest(token, cookieSecret), ticket };
+    });
+    research.collection.issueBatch(entries, expiresAt);
+    return entries.map(({ ticket }) => ticket);
   }
 
   function apiGuide(label: "script" | "ai", request: FastifyRequest) {
@@ -232,7 +237,7 @@ export function registerTaskRoutes(routes: FastifyInstance, deps: TaskRouteDepen
         targetProductId: body.targetProductId as string | undefined,
         targetQuantity: body.targetQuantity as number | undefined,
       });
-      return reply.code(201).send(issueResearchTicket(request, task));
+      return reply.code(201).send(issueResearchTickets(request, [task])[0]);
     } catch (error) {
       if (error instanceof TaskInputError) return reply.code(400).send({ message: error.message });
       throw error;
@@ -270,7 +275,13 @@ export function registerTaskRoutes(routes: FastifyInstance, deps: TaskRouteDepen
     if (!subtype.ok || subtype.definition.id.endsWith(".legacy_unspecified")) {
       return reply.code(400).send({ message: "必须指定有效的明确来源子类型" });
     }
-    if (!isScenarioId(body.scenarioId)) return reply.code(400).send({ message: "剧本无效" });
+    const scenarioId = body.scenarioId;
+    if (!isScenarioId(scenarioId)) return reply.code(400).send({ message: "剧本无效" });
+    const isBatch = body.count !== undefined;
+    const count = isBatch ? body.count : 1;
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > MAX_TASK_TICKET_COUNT) {
+      return reply.code(400).send({ message: `签发数量必须是 1 至 ${MAX_TASK_TICKET_COUNT} 的整数` });
+    }
     const batchId = normalizeIdentifier(body.batchId);
     if (!batchId) return reply.code(400).send({ message: "batchId 格式无效" });
     const subjectId = label === "human" ? "human" : normalizeIdentifier(body.subjectId);
@@ -285,15 +296,15 @@ export function registerTaskRoutes(routes: FastifyInstance, deps: TaskRouteDepen
     if (!metadata.ok) return reply.code(400).send({ message: metadata.message });
     if ("categoryId" in body) return reply.code(400).send({ message: "商品大类由任务随机分配或指定商品确定，不能外部覆盖" });
     try {
-      const task = issueTask({
-        label, sourceSubtype: subtype.definition.id, scenarioId: body.scenarioId,
+      const tasks = Array.from({ length: count }, () => issueTask({
+        label, sourceSubtype: subtype.definition.id, scenarioId,
         batchId, subjectId, recoveryFault: body.recoveryFault as RecoveryFault | undefined,
-        
         runnerId, actorMetadata: metadata.value ?? null,
         targetProductId: body.targetProductId as string | undefined,
         targetQuantity: body.targetQuantity as number | undefined,
-      });
-      return reply.code(201).send(issueResearchTicket(request, task));
+      }));
+      const tickets = issueResearchTickets(request, tasks);
+      return reply.code(201).send(isBatch ? { tickets } : tickets[0]);
     } catch (error) {
       if (error instanceof TaskInputError) return reply.code(400).send({ message: error.message });
       throw error;

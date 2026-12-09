@@ -41,6 +41,24 @@ describe("research collection gates", () => {
     collection.close();
   });
 
+  it("rolls back tasks, tickets and sample numbers when batch issuance fails", () => {
+    const { collection } = fixture();
+    const input = { label: "human", sourceSubtype: "human.manual", scenarioId: "compare", batchId: "bulk" } as const;
+    const first = issueTask(input);
+    const second = issueTask(input);
+    const expiresAt = "2099-01-01";
+    try {
+      expect(() => collection.issueBatch([
+        { task: first, tokenDigest: "duplicate" },
+        { task: second, tokenDigest: "duplicate" },
+      ], expiresAt)).toThrow(/UNIQUE constraint failed: tickets.token_digest/);
+      expect(collection.listTasks("bulk")).toEqual([]);
+      expect(collection.taskForTicketDigest("duplicate")).toBeNull();
+      collection.issue(first, "retry", expiresAt);
+      expect(collection.db.prepare("SELECT task_sequence FROM tasks WHERE id=?").get(first.id)?.task_sequence).toBe(1);
+    } finally { collection.close(); }
+  });
+
   it("rejects a smaller paid coupon even when another order later uses the largest coupon", () => {
     const task = issueTask({ label: "script", sourceSubtype: "script.http_client", scenarioId: "coupon", batchId: "batch-b" });
     const [small, largest] = [...task.coupons].sort((a, b) => a.amount - b.amount).filter((_, index) => index === 0 || index === 2);

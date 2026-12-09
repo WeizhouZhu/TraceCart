@@ -2,6 +2,17 @@
 import type { ActorLabel } from "./types";
 export type ScenarioId = "compare" | "purchase" | "coupon" | "recovery_network" | "recovery_stock" | "recovery";
 export type RecoveryFault = "network_error" | "out_of_stock";
+
+export const MAX_TASK_TICKET_COUNT = 100;
+
+export interface TaskTicket {
+  taskInstanceId: string;
+  url: string;
+  expiresAt: string;
+  task: { text: string; answerRequired: boolean };
+  goal: TaskGoal;
+}
+
 export interface IssuedCoupon {
   id: string;
   amount: number;

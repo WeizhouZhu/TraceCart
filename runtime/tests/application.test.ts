@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { secretDigest } from "../shared/security";
 import { products } from "../../commerce-platform/backend/catalog";
 import type { CheckoutDraft } from "../../contracts/types";
+import { MAX_TASK_TICKET_COUNT, type TaskTicket } from "../../contracts/task";
 
 // 只使用临时隔离库验证组合后的真实接口，绝不连接远程或现行研究数据库。
 const directory = mkdtempSync(path.join(tmpdir(), "tracecart-boundaries-"));
@@ -458,6 +459,39 @@ it("人类签发无需参与者编号，未采集完成的任务不出现在任�
   const summary=(await control.inject({url:"/api/admin/summary",headers:{cookie:adminCookie}})).json();expect(summary.totals).toEqual(before);
 });
 
+
+it("按签发数量为同一剧本创建独立的一次性访问链接", async () => {
+  const batchId = "human-bulk-issuance";
+  const payload = { label: "human", sourceSubtype: "human.manual", scenarioId: "purchase", batchId, targetQuantity: 2 };
+  const url = "/api/admin/task-tickets";
+  const headers = { cookie: adminCookie };
+  expect((await control.inject({ method: "POST", url, payload: { ...payload, count: 3 } })).statusCode).toBe(401);
+  for (const count of [0, 1.5, MAX_TASK_TICKET_COUNT + 1, "3", null]) {
+    expect((await control.inject({ method: "POST", url, headers, payload: { ...payload, count } })).statusCode).toBe(400);
+  }
+  const issued = await control.inject({ method: "POST", url, headers, payload: { ...payload, count: 3 } });
+  expect(issued.statusCode).toBe(201);
+  const { tickets } = issued.json<{ tickets: TaskTicket[] }>();
+  expect(tickets).toHaveLength(3);
+  expect(new Set(tickets.map(ticket => ticket.url)).size).toBe(3);
+  expect(new Set(tickets.map(ticket => ticket.taskInstanceId)).size).toBe(3);
+  expect(new Set(tickets.map(ticket => ticket.expiresAt)).size).toBe(1);
+  const db = new DatabaseSync(path.join(directory, "data.sqlite"), { readOnly: true });
+  try {
+    const taskIds = db.prepare("SELECT id FROM tasks WHERE batch_id=?").all(batchId).map(row => row.id);
+    expect(new Set(taskIds)).toEqual(new Set(tickets.map(ticket => ticket.taskInstanceId)));
+  } finally { db.close(); }
+  for (const ticket of tickets) {
+    expect(ticket.goal.targetQuantity).toBe(2);
+    const claim = () => storefront.inject({
+      method: "POST", url: "/api/claim", payload: { token: new URL(ticket.url).hash.slice(1) },
+    });
+    const claimed = await claim();
+    expect(claimed.statusCode).toBe(200);
+    expect(claimed.json()).toEqual({ claimed: true, redirectTo: "/task" });
+    expect((await claim()).statusCode).toBe(410);
+  }
+});
 
 it("管理员软删除隐藏全部读取入口且不物理删除原始数据",async()=>{
  const db=new DatabaseSync(path.join(directory,"data.sqlite"));

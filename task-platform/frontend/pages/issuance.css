@@ -7,4 +7,9 @@
 .issue-primary,.issue-actions button,.issue-actions a{display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:9px 16px;border:1px solid var(--ops-line);border-radius:8px;background:#fff;color:var(--ops-ink);font:inherit;font-size:13px;font-weight:600;text-decoration:none;cursor:pointer}
 .issue-primary{background:var(--ops-blue);color:#fff;border-color:var(--ops-blue)}.issue-primary:disabled{opacity:.5;cursor:not-allowed}.issue-actions{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0}.issue-tag{display:inline-block;padding:4px 9px;background:#edf3ff;color:#2859d9;border-radius:6px;font-size:12px}
 .issue-link{display:block;overflow-wrap:anywhere;background:#f5f7fb;padding:14px;border-radius:8px;margin:14px 0}.issue-empty{display:grid;min-height:210px;place-items:center;color:var(--ops-muted);font-size:13px}.issue-result .issue-help{margin-top:24px}.issue-notice{padding:12px;background:#fff6e8;border-radius:8px;font-size:13px}
+.issue-actions{align-items:center;justify-content:space-between;margin:12px 0}
+.issue-links{display:grid;gap:8px;list-style:none;margin:12px 0;padding:0}
+.issue-link-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:6px}
+.issue-link-row input{min-width:0;background:#f5f7fb;font-size:13px}
+.issue-link-row button,.issue-link-row a{padding:7px 8px;border:1px solid var(--ops-line);border-radius:8px;background:#fff;color:var(--ops-blue);font:inherit;font-size:13px;white-space:nowrap;text-decoration:none;cursor:pointer}
 @media(max-width:760px){.issue-layout{grid-template-columns:1fr}.issue-card{padding:20px}}
