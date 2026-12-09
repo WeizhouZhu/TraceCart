@@ -7,7 +7,7 @@ import { expect, test } from "vitest";
 import { ResearchDatabase } from "../../runtime/research-db";
 import type { StoredSession } from "../../contracts/runtime";
 import type { TaskInstance } from "../../contracts/task";
-import type { TaskVerdict } from "../../contracts/research";
+import type { ResearchRecord, TaskVerdict } from "../../contracts/research";
 import { registerCollectionLifecycle, completeCollection, resumeCollection } from "./collection-lifecycle";
 
 test.each(["incomplete", "passed"] as const)("archives %s task context after collection ends", async status => {
@@ -77,4 +77,29 @@ test("human navigation revokes a pagehide candidate and a later complete documen
   const second = completeCollection(deps, session, [one, { documentId: "two", finalSequence: 1, eventCount: 1 }], "browser_pagehide_received");
   expect(second.completionId).not.toBe(first.completionId);
   expect(second.eventCount).toBe(2);
+});
+
+test.each([999, 1000, 1001])("human close accepts missing trajectory after %i ms only within the delivery window", delay => {
+  const received = Date.parse("2026-12-02T00:00:00.000Z");
+  const session = { sessionId: "s", collectionTaskId: "t", sourceSubtype: "human.manual" } as StoredSession;
+  const rows: ResearchRecord[] = [];
+  const write = (kind: string, data: Record<string, unknown>) => {
+    rows.push({ id: String(rows.length), taskId: "t", sessionId: "s", kind, data, occurredAt: new Date(received).toISOString() });
+  };
+  const deps = { store: { records: () => rows, getTask: () => ({ sourceSubtype: "human.manual" } as TaskInstance), transaction: <T>(fn: () => T) => fn() },
+    sessions: new Map(), authorize: () => true, businessVerdict: () => ({ status: "passed" } as TaskVerdict),
+    finalVerdict: () => ({ status: "passed" } as TaskVerdict), now: () => new Date(received + delay).toISOString(),
+    record: (_session: StoredSession, kind: string, data: Record<string, unknown>) => write(kind, data) };
+  const documents = [{ documentId: "doc", finalSequence: 2, eventCount: 2 }];
+  const complete = () => completeCollection(deps, session, documents, "browser_pagehide_received");
+  write("collection_started", {});
+  write("trajectory", { documentId: "doc", sequence: 2, eventType: "document_end", serverReceivedAt: new Date(received).toISOString(),
+    payloadJson: JSON.stringify({ finalSequence: 2, eventCount: 2, priorityClose: true }) });
+  expect(complete).toThrow("document sequence incomplete");
+  write("trajectory", { documentId: "doc", sequence: 1, serverReceivedAt: new Date(received + delay).toISOString() });
+  if (delay <= 1000) expect(complete()).toMatchObject({ eventCount: 2 });
+  else {
+    expect(complete).toThrow("document close delivery timed out");
+    expect(rows.some(row => row.kind === "collection_completed")).toBe(false);
+  }
 });

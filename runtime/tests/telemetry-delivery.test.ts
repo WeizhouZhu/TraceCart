@@ -71,3 +71,26 @@ test("large foreground batches avoid keepalive deadlock and closing beacons obey
   await settle();
   expect(JSON.parse(storage.get("store.pending")!).events.length).toBeGreaterThan(0);
 });
+
+test("human pagehide sends a standalone end marker before a large unfinished upload", async () => {
+  const listeners = new Map<string, (event: { persisted: boolean }) => void>();
+  const beacons: Blob[] = [];
+  vi.stubGlobal("document", { visibilityState: "visible", hasFocus: () => true, addEventListener: () => {} });
+  vi.stubGlobal("window", { location: { pathname: "/", search: "" }, scrollX: 0, scrollY: 0,
+    addEventListener: (event: string, callback: (event: { persisted: boolean }) => void) => listeners.set(event, callback),
+    setInterval: () => 1, clearInterval: () => {} });
+  vi.stubGlobal("navigator", { sendBeacon: (_url: string, body: Blob) => { beacons.push(body); return true; } });
+  vi.stubGlobal("fetch", () => new Promise(() => {}));
+  const sdk = await import("../../data-platform/sdk/telemetry");
+  sdk.initTelemetry(true);
+  for (let i = 0; i < 110; i++) sdk.trackBusiness("burst", { padding: "中".repeat(2000) });
+  listeners.get("beforeunload")!({ persisted: false });
+  expect(beacons).toHaveLength(0);
+  listeners.get("pagehide")!({ persisted: false });
+  const batches = await Promise.all(beacons.map(async blob => JSON.parse(await blob.text())));
+  expect(batches.length).toBeGreaterThan(1);
+  expect(batches[0].events).toEqual([expect.objectContaining({ sequence: 114, eventType: "document_end",
+    payload: expect.objectContaining({ finalSequence: 114, priorityClose: true }) })]);
+  expect(batches[1].events[0].sequence).toBe(1);
+  expect(beacons.reduce((sum, blob) => sum + blob.size, 0)).toBeLessThanOrEqual(60 * 1024);
+});

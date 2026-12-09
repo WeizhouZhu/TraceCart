@@ -41,12 +41,13 @@ declare global { interface Window { __tracecartFinalize?: () => Promise<{ confir
 function documentManifests(): DocumentManifest[] {
   try { return JSON.parse(sessionStorage.getItem("store.documents") ?? "[]") as DocumentManifest[]; } catch { return []; }
 }
-function endDocument() {
+function endDocument(prioritizeClose = false) {
   if (capturePaused || documentEnded) return;
   documentEnded = true;
   if (timer) window.clearInterval(timer);
   if (pointerTimer) window.clearInterval(pointerTimer);
-  add("document_end", { finalSequence: sequence + 1, eventCount: sequence + 1 });
+  add("document_end", { finalSequence: sequence + 1, eventCount: sequence + 1,
+    ...(prioritizeClose && { priorityClose: true }) });
   const documents = documentManifests().filter(doc => doc.documentId !== documentId);
   documents.push({ documentId, finalSequence: sequence, eventCount: sequence });
   try { sessionStorage.setItem("store.documents", JSON.stringify(documents)); } catch { /* 服务端仍逐文档校对实际事件。 */ }
@@ -101,10 +102,10 @@ function add(eventType: string, payload: Record<string, unknown> = {}) {
     route: window.location.pathname + window.location.search,
     payload: { documentId, performanceNow: performance.now(), visibilityState: document.visibilityState, hasFocus: document.hasFocus(), ...payload },
   });
-  if (queue.length >= 100) void flush();
+  if (!documentEnded && queue.length >= 100) void flush();
 }
 
-async function flush(useBeacon = false) {
+async function flush(useBeacon = false, prioritizeClose = false) {
   if (capturePaused) return;
   // 正常提交串行化；生命周期 beacon 可以重复发送未确认事件，由服务端事件ID幂等。
   if (!useBeacon && inFlight) { await inFlightCompletion; return; }
@@ -140,14 +141,17 @@ async function flush(useBeacon = false) {
     // true 只表示浏览器接收发送任务，不代表服务端提交；不删队列、不清重试状态。
     unconfirmedBeaconAttempts += 1;
     // 关闭时分批尽力发送全部未确认事件；每片稳定eventId，服务端只认可实际完整落库。
-    const outstanding = [...(inFlight ?? []), ...queue];
+    const pending = [...(inFlight ?? []), ...queue];
+    const terminal = prioritizeClose ? pending.find(event => event.eventType === "document_end"
+      && event.payload?.documentId === documentId) : undefined;
+    const outstanding = terminal ? [terminal, ...pending.filter(event => event !== terminal)] : pending;
     const template = JSON.parse(body);
     let offset = 0, sentBytes = 0;
     while (offset < outstanding.length) {
       // Beacon同样受约64KiB在途总预算约束，按实际UTF-8字节而非事件条数分片。
       const budget = Math.min(48 * 1024, 60 * 1024 - sentBytes);
       if (budget < 2048) break;
-      let part = outstanding.slice(offset, offset + 100);
+      let part = outstanding.slice(offset, offset + (terminal && offset === 0 ? 1 : 100));
       let blob: Blob;
       while (true) {
         blob = new Blob([JSON.stringify({ ...template, batchId: createId(), batchSequence: batchSequence + 1,
@@ -288,7 +292,7 @@ async function submitBrowserSnapshot() {
 }
 
 /** 三类主体、全部任务共用同一个 10Hz 位置时钟。 */
-export function initTelemetry() {
+export function initTelemetry(prioritizeClose = false) {
   if (initialized) return;
   initialized = true;
   window.__tracecartFinalize = finalizeTelemetry;
@@ -383,7 +387,7 @@ export function initTelemetry() {
 
   document.addEventListener("visibilitychange", () => {
     add("visibility_change", { state: document.visibilityState });
-    if (document.visibilityState === "hidden") { latestPointer = null; previousSample = null; void flush(true); }
+    if (document.visibilityState === "hidden") { latestPointer = null; previousSample = null; void flush(!prioritizeClose); }
   });
   window.addEventListener("focus", () => add("window_focus"));
   window.addEventListener("blur", () => add("window_blur"));
@@ -391,11 +395,15 @@ export function initTelemetry() {
   window.addEventListener("offline", () => add("network_offline"));
   window.addEventListener("resize", () => add("viewport_resize", { viewportWidth: innerWidth, viewportHeight: innerHeight, outerWidth, outerHeight, devicePixelRatio }), { passive: true });
   window.addEventListener("pageshow", (event) => add("page_show", { persisted: event.persisted }));
-  window.addEventListener("pagehide", (event) => { add("page_hide", { persisted: event.persisted, scrollY: window.scrollY }); endDocument(); void flush(true); });
+  window.addEventListener("pagehide", (event) => {
+    add("page_hide", { persisted: event.persisted, scrollY: window.scrollY });
+    endDocument(prioritizeClose);
+    void flush(true, prioritizeClose);
+  });
 
   window.addEventListener("beforeunload", () => {
     add("page_leave", { scrollY: window.scrollY });
-    void flush(true);
+    if (!prioritizeClose) void flush(true);
   });
   window.addEventListener("error", (event) => add("client_error", { errorType: event.error?.name ?? "Error", sameOriginScript: event.filename?.startsWith(location.origin) ?? false }));
   window.addEventListener("unhandledrejection", (event) => add("unhandled_rejection", { reasonType: event.reason?.constructor?.name ?? typeof event.reason }));

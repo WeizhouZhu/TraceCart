@@ -28,7 +28,7 @@ let active=false;
 function inspect(){
  if(capturePaused||!businessRoute())return;
  if(!authorized){channel?.postMessage({type:'probe',nonce});return;}
- if(!active){active=true;trackPageView(location.pathname+location.search);initTelemetry();}
+ if(!active){active=true;trackPageView(location.pathname+location.search);initTelemetry(true);}
  else if(!documentEnded)trackPageView(location.pathname+location.search);
 }
 setInterval(inspect,100);inspect();

@@ -23,6 +23,7 @@ export interface LifecycleDependencies {
   isCollectionActive?(session: StoredSession): boolean;
 }
 export interface DocumentCompletion { documentId: string; finalSequence: number; eventCount: number }
+const HUMAN_CLOSE_GRACE_MS = 1_000;
 
 /** 结束仅承认已入库的逐文档连续序列；不可用客户端“已发送”替代确认。 */
 export function completeCollection(deps: LifecycleDependencies, session: StoredSession, documents: DocumentCompletion[], origin: string) {
@@ -46,6 +47,12 @@ export function completeCollection(deps: LifecycleDependencies, session: StoredS
     if (!terminal || endPayload.finalSequence !== doc.finalSequence || endPayload.eventCount !== doc.eventCount) throw new Error("document end marker missing");
     if (sequences.size !== doc.finalSequence || events.length !== doc.eventCount
       || [...sequences].some(value => !Number.isSafeInteger(value) || value < 1 || value > doc.finalSequence)) throw new Error("document sequence incomplete");
+    if (origin === "browser_pagehide_received" && endPayload.priorityClose === true) {
+      const deadline = Date.parse(String(terminal.data.serverReceivedAt)) + HUMAN_CLOSE_GRACE_MS;
+      if (!events.every(event => Date.parse(String(event.data.serverReceivedAt)) <= deadline)) {
+        throw new Error("document close delivery timed out");
+      }
+    }
   }
   const actualIds = new Set(rows.filter(row => row.kind === "trajectory").map(row => String(row.data.documentId ?? "")));
   if ([...actualIds].some(id => !ids.has(id))) throw new Error("document manifest incomplete");
