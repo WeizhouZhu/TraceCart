@@ -12,6 +12,7 @@ await mkdir(dest,{recursive:true});
 const versions=await readFile(path.join(here,'../../contracts/data-version.ts'),'utf8').catch(()=>readFile(path.join(here,'../../../contracts/data-version.ts'),'utf8'));
 let sdk=await readFile(path.join(here,'../sdk/telemetry.ts'),'utf8');
 let fingerprint=await readFile(path.join(here,'../sdk/fingerprint.ts'),'utf8');
+const browserPage=await readFile(path.join(here,'../../contracts/browser-page.ts'),'utf8');
 const strip=s=>s.replace(/^import .*;\r?\n/gm,'').replace(/\bexport /g,'');
 sdk=strip(sdk);fingerprint=strip(fingerprint);
 sdk=sdk.replace(/declare global \{ interface Window .*\r?\n/,'');
@@ -65,6 +66,7 @@ async function inspectRoute(){
    captureSessionId=mode.sessionId;captureDataVersion=mode.dataVersion;checked=true;}
   finally{checking=false;}
  }
+ if(document.readyState==='loading'&&!document.querySelector('meta[name="browser-page-context"]'))return;
  if(!active&&businessRoute()&&document.documentElement){active=true;trackPageView(location.pathname+location.search);initTelemetry();}
  else if(active&&!documentEnded&&businessRoute())trackPageView(location.pathname+location.search);
 }
@@ -75,7 +77,7 @@ chrome.runtime.onMessage.addListener((message,_sender,reply)=>{
  finalizeTelemetry().then(reply,error=>reply({confirmed:false,error:String(error)}));return true;
 });
 `;
-const source=`(()=>{const createId=()=>crypto.randomUUID();\n${strip(versions)}\n${fingerprint}\n${sdk}\n${bootstrap}\n})();`;
+const source=`(()=>{const createId=()=>crypto.randomUUID();\n${strip(versions)}\n${strip(browserPage)}\n${fingerprint}\n${sdk}\n${bootstrap}\n})();`;
 const result=await transformWithOxc(source,'content.ts',{target:'es2022'});
 await writeFile(path.join(dest,'content.js'),result.code);
 await writeFile(path.join(dest,'config.js'),`globalThis.COLLECTOR_ORIGIN=${JSON.stringify(origin)};\n(()=>{${strip(versions)}\nglobalThis.DATA_VERSION=DATA_VERSION;})();\nglobalThis.TRACECART_RUNTIME_DATA_VERSION=true;\n`);

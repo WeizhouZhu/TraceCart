@@ -1,3 +1,6 @@
+import { MysqlConnection, type QueryStore } from "./storage/mysql";
+import { detailKinds, storeDetails, readDetails } from "./storage/pages";
+import { requestWindows, requestInWindow } from "../contracts/collection-state";
 import { DATA_VERSION } from "../contracts/data-version";
 import { activeCompletion } from "../contracts/collection-state";
 import type { TaskVerdict, ResearchRecord } from "../contracts/research";
@@ -17,9 +20,17 @@ interface TicketRow {
 }
 
 export class ResearchDatabase {
-  readonly db: DatabaseSync;
+  readonly db: QueryStore;
+  private pending: ResearchRecord[] = [];
+  private writing = false;
+  private locked = new Map<string, {task:string, active:boolean}>();
 
-  constructor(readonly file: string) {
+  constructor(readonly file: string, readonly mysql = false) {
+    if (mysql) {
+      this.db = new MysqlConnection();
+      this.collectionVersion();
+      return;
+    }
     mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     this.db.exec(`
@@ -65,7 +76,7 @@ export class ResearchDatabase {
       );
     `);
     // 持锁后检查字段，两个运行进程同时启动也只迁移一次；冻结JSON和哈希不改写。
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec(this.mysql ? "START TRANSACTION" : "BEGIN IMMEDIATE");
     try {
       const columns = this.db.prepare("PRAGMA table_info(tasks)").all().map(row => row.name);
       if (!columns.includes("task_version")) this.db.exec("ALTER TABLE tasks ADD COLUMN task_version INTEGER");
@@ -169,6 +180,10 @@ export class ResearchDatabase {
 
   // 每次启用都换代，回退数字时也不会重新接收旧会话的待传数据。
   switchCollectionVersion(revision: number, step: 1 | -1) {
+    if (this.mysql) return this.transaction(() => {
+      const changed = this.db.prepare("UPDATE collection_version SET version=version+?,revision=revision+1 WHERE singleton=1 AND revision=? AND version+? BETWEEN 1 AND 2147483647").run(step,revision,step);
+      return changed.changes ? this.collectionVersion() : undefined;
+    });
     return this.db.prepare(`UPDATE collection_version SET version=version+?,revision=revision+1
       WHERE singleton=1 AND revision=? AND version+? BETWEEN 1 AND 2147483647 RETURNING version,revision`)
       .get(step, revision, step) as { version: number; revision: number } | undefined;
@@ -187,7 +202,8 @@ export class ResearchDatabase {
   issueBatch(entries: readonly { task: TaskInstance; tokenDigest: string }[], expiresAt: string) {
     return this.transaction(() => entries.map(({ task, tokenDigest }) => {
       const ticketId = randomUUID();
-      const serial = Number(this.db.prepare(`INSERT INTO sample_counters(scenario_id,last_sequence) VALUES(?,1)
+      if (this.mysql) this.db.prepare("INSERT INTO sample_counters VALUES(?,1) ON DUPLICATE KEY UPDATE last_sequence=last_sequence+1").run(task.scenarioId);
+      const serial = this.mysql ? Number(this.db.prepare("SELECT last_sequence FROM sample_counters WHERE scenario_id=?").get(task.scenarioId)!.last_sequence) : Number(this.db.prepare(`INSERT INTO sample_counters(scenario_id,last_sequence) VALUES(?,1)
         ON CONFLICT(scenario_id) DO UPDATE SET last_sequence=last_sequence+1 RETURNING last_sequence`).get(task.scenarioId)!.last_sequence);
       const prefix: Record<string, string> = { compare: "01", purchase: "02", coupon: "03", recovery_network: "04", recovery_stock: "05" };
       const sampleId = `${prefix[task.scenarioId] ?? "历史"}-${String(serial).padStart(4, "0")}`;
@@ -206,9 +222,9 @@ export class ResearchDatabase {
   }
 
   claim<T extends { sessionId: string; startedAt: string }>(tokenDigest: string, session: T, current = new Date().toISOString()) {
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec(this.mysql ? "START TRANSACTION" : "BEGIN IMMEDIATE");
     try {
-      const row = this.db.prepare("SELECT k.id,k.task_id,k.expires_at,k.used_at FROM tickets k JOIN tasks t ON t.id=k.task_id WHERE k.token_digest=? AND t.is_delete=0")
+      const row = this.db.prepare("SELECT k.id,k.task_id,k.expires_at,k.used_at FROM tickets k JOIN tasks t ON t.id=k.task_id WHERE k.token_digest=? AND t.is_delete=0" + (this.mysql ? " FOR UPDATE" : ""))
         .get(tokenDigest) as unknown as TicketRow | undefined;
       if (!row || row.used_at || row.expires_at <= current) {
         this.db.exec("ROLLBACK");
@@ -261,6 +277,11 @@ export class ResearchDatabase {
     if (!this.getTask(session.collectionTaskId)) return; // 已删除任务不接受迟到会话写入。
     const existing = this.db.prepare("SELECT sample_id,task_id FROM sessions WHERE id=?").get(session.sessionId);
     if (existing && existing.task_id !== session.collectionTaskId) throw new Error("Session sample cannot be rebound to another task");
+    if (this.mysql) {
+      if (!existing) throw new Error("Unclaimed session");
+      this.db.prepare("UPDATE sessions SET data_json=json_set(?,'$.dataVersion',data_version),change_seq=change_seq+1 WHERE id=? AND is_delete=0").run(JSON.stringify(session),session.sessionId);
+      return;
+    }
     this.db.prepare(`INSERT INTO sessions(id,task_id,started_at,data_json,sample_id,data_version,collection_revision)
       SELECT ?,?,?,json_set(?,'$.dataVersion',version),?,version,revision FROM collection_version
       WHERE singleton=1 AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND is_delete=0)
@@ -279,8 +300,21 @@ export class ResearchDatabase {
     return sample;
   }
 
-  record(taskId: string, sessionId: string, kind: string, data: Record<string, unknown>, occurredAt = new Date().toISOString(), activeOnly = false) {
+  record(taskId: string, sessionId: string, kind: string, data: Record<string, unknown>, occurredAt = new Date().toISOString(), activeOnly = false): string|null {
+    if (this.mysql && !this.writing) return this.transaction<string|null>(() => this.record(taskId,sessionId,kind,data,occurredAt,activeOnly));
     const id = randomUUID();
+    if (this.mysql) {
+      if (!this.locked.has(sessionId)) {
+        const row = this.db.prepare(`SELECT s.task_id, (s.collection_revision=v.revision AND s.data_version=v.version) AS enabled
+          FROM sessions s JOIN collection_version v ON v.singleton=1 WHERE s.id=? AND s.is_delete=0 FOR UPDATE`).get(sessionId);
+        if (!row) return null;
+        this.locked.set(sessionId,{task:String(row.task_id),active:!!row.enabled});
+      }
+      const lock = this.locked.get(sessionId)!;
+      if (lock.task !== taskId || (activeOnly && !lock.active)) return null;
+      this.pending.push({id,taskId,sessionId,kind,data,occurredAt});
+      return id;
+    }
     // 判定与插入同一SQL执行，另一进程删除后，迟到批次也不能重新写入。
     const result=this.db.prepare(`INSERT INTO records(id,task_id,session_id,kind,occurred_at,data_json)
       SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM tasks WHERE id=? AND is_delete=0)
@@ -291,16 +325,48 @@ export class ResearchDatabase {
   }
 
   /** 同步批次事务：记录、批次摘要与会话计数全部成功后才提交。 */
+  private flush() {
+    if (!this.pending.length) return;
+    const batch = this.pending.splice(0);
+    storeDetails(this.db,batch.filter(r => detailKinds.has(r.kind)));
+    for (const row of batch) if (!detailKinds.has(row.kind)) {
+      this.db.prepare("INSERT INTO records VALUES(?,?,?,?,?,?)").run(row.id,row.taskId,row.sessionId,row.kind,row.occurredAt,JSON.stringify(row.data));
+    }
+    for (const sid of new Set(batch.map(r=>r.sessionId))) {
+      const group = batch.filter(r=>r.sessionId===sid);
+      const task = group[0].taskId;
+      const count = (kind:string) => group.filter(r=>r.kind===kind).length;
+      if (group.some(r => !["agent_context_review","agent_context_manual_review","human_capture_consent","post_collection_request","collection_resume_review"].includes(r.kind))) {
+        this.db.prepare("UPDATE tasks SET is_valid=0,validated_at=NULL,validity_reason='evidence_changed' WHERE id=?").run(task);
+        this.db.prepare("UPDATE sessions SET is_valid=0,validated_at=NULL,validity_reason='evidence_changed' WHERE task_id=?").run(task);
+      }
+      this.db.prepare(`UPDATE sessions SET change_seq=change_seq+1,event_count=event_count+?,snapshot_count=snapshot_count+?,
+        batch_count=batch_count+?,request_count=request_count+?,page_count=(SELECT COUNT(*) FROM pages WHERE session_id=?) WHERE id=?`)
+        .run(count("trajectory"),count("browser_snapshot"),count("telemetry_batch"),count("request"),sid,sid);
+      if (group.some(r=>["collection_completed","collection_resumed","collection_started","post_collection_request"].includes(r.kind))
+          || ((count("trajectory") || count("request")) && this.db.prepare("SELECT completed FROM sessions WHERE id=?").get(sid)?.completed)) {
+        const life = this.lifecycleRecords(task).filter(r=>r.sessionId===sid);
+        const windows = requestWindows(life);
+        const requests = this.records(task).filter(r=>r.sessionId===sid && requestInWindow(r,windows)).length;
+        this.db.prepare("UPDATE sessions SET completed=?,request_count=? WHERE id=?").run(Number(windows.has(sid)),requests,sid);
+      }
+    }
+  }
+
   transaction<T>(write: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
-    try { const result = write(); this.db.exec("COMMIT"); return result; }
+    if (this.writing) return write();
+    this.db.exec(this.mysql ? "START TRANSACTION" : "BEGIN IMMEDIATE");
+    this.writing = true;
+    try { const result = write(); this.flush(); this.db.exec("COMMIT"); return result; }
     catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    finally { this.writing=false; this.pending=[]; this.locked.clear(); }
   }
 
   existingTelemetryEventIds(taskId: string, sessionId: string, eventIds: string[]): Set<string> {
     if (!eventIds.length) return new Set();
     // 每批一次查询，复用已有 task/kind 索引；不新增表或索引、不扫描其他任务。
     const placeholders = eventIds.map(() => "?").join(",");
+    if (this.mysql) return new Set(this.db.prepare(`SELECT id FROM detail_ids WHERE session_id=? AND kind='trajectory' AND id IN (${placeholders})`).all(sessionId,...eventIds).map(r=>String(r.id)));
     const rows = this.db.prepare(`SELECT json_extract(data_json,'$.eventId') AS eventId FROM records
       WHERE task_id=? AND kind='trajectory' AND session_id=?
       AND json_extract(data_json,'$.eventId') IN (${placeholders})`).all(taskId, sessionId, ...eventIds) as unknown as { eventId: string }[];
@@ -308,16 +374,19 @@ export class ResearchDatabase {
   }
 
   records(taskId: string): ResearchRecord[] {
+    this.flush();
     const rows = this.db.prepare("SELECT id,task_id,session_id,kind,occurred_at,data_json FROM records WHERE task_id=? AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=records.task_id AND t.is_delete=0) ORDER BY occurred_at,id")
       .all(taskId) as unknown as Array<{ id: string; task_id: string; session_id: string; kind: string; occurred_at: string; data_json: string }>;
-    return rows.map((row) => ({
+    const result = rows.map((row) => ({
       id: row.id, taskId: row.task_id, sessionId: row.session_id,
-      kind: row.kind, occurredAt: row.occurred_at,
+      kind: row.kind.replace(/^unlinked_/,""), occurredAt: row.occurred_at,
       data: JSON.parse(row.data_json) as Record<string, unknown>,
     }));
+    return this.mysql ? [...result,...readDetails(this.db,taskId)].sort((a,b)=>a.occurredAt.localeCompare(b.occurredAt)||a.id.localeCompare(b.id)) : result;
   }
 
   allRecords(): ResearchRecord[] {
+    if (this.mysql) throw new Error("Use the streaming session archive");
     const rows = this.db.prepare("SELECT id,task_id,session_id,kind,occurred_at,data_json FROM records WHERE EXISTS(SELECT 1 FROM tasks t WHERE t.id=records.task_id AND t.is_delete=0) ORDER BY occurred_at,id")
       .all() as unknown as Array<{ id: string; task_id: string; session_id: string; kind: string; occurred_at: string; data_json: string }>;
     return rows.map((row) => ({
@@ -335,18 +404,22 @@ export class ResearchDatabase {
 
   /** 生命周期判定只读取文档身份，不加载截图、上下文或坐标正文。 */
   lifecycleRecords(taskId: string): ResearchRecord[] {
-    return this.db.prepare(`SELECT id,task_id,session_id,kind,occurred_at,
+    this.flush();
+    const life = this.db.prepare(`SELECT id,task_id,session_id,kind,occurred_at,
       CASE WHEN kind='trajectory' THEN json_object('documentId',json_extract(data_json,'$.documentId')) ELSE data_json END AS data
       FROM records WHERE task_id=? AND kind IN ('collection_started','collection_completed','collection_resumed','trajectory')`).all(taskId)
       .map(row => ({id:String(row.id),taskId:String(row.task_id),sessionId:String(row.session_id),kind:String(row.kind),occurredAt:String(row.occurred_at),data:JSON.parse(String(row.data))}));
+    return this.mysql ? [...life,...readDetails(this.db,taskId,true)] : life;
   }
 
-  saveVerdict(verdict: TaskVerdict) {
+  saveVerdict(verdict: TaskVerdict): void {
+    if (this.mysql && !this.writing) return this.transaction(()=>this.saveVerdict(verdict));
+    this.flush();
     // SAVEPOINT既可独立执行，也可嵌入采集收尾事务，判定与有效位同步提交。
-    this.db.exec("SAVEPOINT sample_verdict");
+    if (!this.mysql) this.db.exec("SAVEPOINT sample_verdict");
     try {
-      if (!this.getTask(verdict.taskId)) { this.db.exec("RELEASE sample_verdict"); return; }
-      this.db.prepare(`INSERT INTO verdicts(task_id,status,verified_at,data_json) VALUES(?,?,?,?)
+      if (!this.getTask(verdict.taskId)) { if (!this.mysql) this.db.exec("RELEASE sample_verdict"); return; }
+      this.db.prepare(this.mysql ? "INSERT INTO verdicts VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE status=VALUES(status),verified_at=VALUES(verified_at),data_json=VALUES(data_json)" : `INSERT INTO verdicts(task_id,status,verified_at,data_json) VALUES(?,?,?,?)
         ON CONFLICT(task_id) DO UPDATE SET status=excluded.status,verified_at=excluded.verified_at,data_json=excluded.data_json`)
         .run(verdict.taskId, verdict.status, verdict.verifiedAt, JSON.stringify(verdict));
       const sessions = Number(this.db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE task_id=?").get(verdict.taskId)!.n);
@@ -360,13 +433,15 @@ export class ResearchDatabase {
       const reason = manual ? "manual_invalidated" : valid ? "passed" : sessions !== 1 ? "session_not_unique" : verdict.status !== "passed" ? "task_not_passed" : !verdict.qualityPassed ? "quality_not_passed" : "lifecycle_incomplete";
       this.db.prepare("UPDATE tasks SET is_valid=?,validated_at=?,validity_reason=? WHERE id=?").run(Number(valid),verdict.verifiedAt,reason,verdict.taskId);
       this.db.prepare("UPDATE sessions SET is_valid=?,validated_at=?,validity_reason=? WHERE task_id=?").run(Number(valid),verdict.verifiedAt,reason,verdict.taskId);
-      this.db.exec("RELEASE sample_verdict");
-    } catch(error) { this.db.exec("ROLLBACK TO sample_verdict; RELEASE sample_verdict"); throw error; }
+      if (!this.mysql) this.db.exec("RELEASE sample_verdict");
+    } catch(error) { if (!this.mysql) this.db.exec("ROLLBACK TO sample_verdict; RELEASE sample_verdict"); throw error; }
   }
 
   /** 软删除按样本事务同步任务与全部会话；原始记录、编号、判定和票据保留。 */
-  deleteSample(taskId: string, reason: string) {
-    this.db.exec("SAVEPOINT sample_deletion");
+  deleteSample(taskId: string, reason: string): void {
+    if (this.mysql && !this.writing) return this.transaction(()=>this.deleteSample(taskId,reason));
+    this.flush();
+    if (!this.mysql) this.db.exec("SAVEPOINT sample_deletion");
     try {
       const task = this.db.prepare("SELECT is_delete FROM tasks WHERE id=?").get(taskId);
       if (!task) throw new Error("Sample not found");
@@ -375,13 +450,15 @@ export class ResearchDatabase {
           .run(new Date().toISOString(),reason,taskId);
         this.db.prepare("UPDATE sessions SET is_delete=1,is_valid=0,validity_reason='deleted' WHERE task_id=?").run(taskId);
       }
-      this.db.exec("RELEASE sample_deletion");
-    } catch (error) { this.db.exec("ROLLBACK TO sample_deletion; RELEASE sample_deletion"); throw error; }
+      if (!this.mysql) this.db.exec("RELEASE sample_deletion");
+    } catch (error) { if (!this.mysql) this.db.exec("ROLLBACK TO sample_deletion; RELEASE sample_deletion"); throw error; }
   }
 
   /** 管理员人工排除独立于任务判定，重验不得悄悄恢复；原始记录不删除。 */
-  invalidateSample(taskId: string, reason: string, auditRequestId = "") {
-    this.db.exec("SAVEPOINT manual_invalidation");
+  invalidateSample(taskId: string, reason: string, auditRequestId = ""): void {
+    if (this.mysql && !this.writing) return this.transaction(()=>this.invalidateSample(taskId,reason,auditRequestId));
+    this.flush();
+    if (!this.mysql) this.db.exec("SAVEPOINT manual_invalidation");
     try {
       const task = this.db.prepare("SELECT manual_invalidated FROM tasks WHERE id=?").get(taskId);
       if (!task) throw new Error("Sample not found");
@@ -393,8 +470,8 @@ export class ResearchDatabase {
         this.db.prepare("UPDATE tasks SET manual_invalidated=1,invalidated_at=?,invalidation_reason=?,is_valid=0,validated_at=NULL,validity_reason='manual_invalidated' WHERE id=?").run(at,reason,taskId);
         this.db.prepare("UPDATE sessions SET is_valid=0,validated_at=NULL,validity_reason='manual_invalidated' WHERE task_id=?").run(taskId);
       }
-      this.db.exec("RELEASE manual_invalidation");
-    } catch(error) {this.db.exec("ROLLBACK TO manual_invalidation; RELEASE manual_invalidation");throw error;}
+      if (!this.mysql) this.db.exec("RELEASE manual_invalidation");
+    } catch(error) {if (!this.mysql) this.db.exec("ROLLBACK TO manual_invalidation; RELEASE manual_invalidation");throw error;}
   }
 
   getVerdict(taskId: string) {
@@ -409,14 +486,15 @@ export class ResearchDatabase {
   }
 
   saveBusinessRows(kind: "carts" | "orders" | "payments", rows: Array<{ sessionId: string; id?: string }>) {
-    const insert = this.db.prepare(`INSERT INTO business_state(kind,id,session_id,data_json) VALUES(?,?,?,?)
+    const insert = this.db.prepare(this.mysql ? "INSERT INTO business_state VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE data_json=VALUES(data_json)" : `INSERT INTO business_state(kind,id,session_id,data_json) VALUES(?,?,?,?)
       ON CONFLICT(kind,id) DO UPDATE SET data_json=excluded.data_json`);
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec(this.mysql ? "START TRANSACTION" : "BEGIN IMMEDIATE");
     try {
       for (const row of rows) {
         const id = kind === "carts" ? row.sessionId : row.id;
         if (!id) throw new Error(`Missing ${kind} business row id`);
         insert.run(kind, id, row.sessionId, JSON.stringify(row));
+        if(this.mysql) this.db.prepare("UPDATE sessions SET change_seq=change_seq+1 WHERE id=?").run(row.sessionId);
       }
       this.db.exec("COMMIT");
     } catch (error) {
@@ -430,6 +508,10 @@ export class ResearchDatabase {
 
 export function openCollectionDatabase(dataDir: string) {
   // 只打开一个采集库；兼容已有路径，防止升级时误建空库或改写历史样本。
+  const driver = process.env.TRACECART_DB_DRIVER ?? "sqlite";
+  if (driver === "mysql") return {collection:new ResearchDatabase("mysql",true)};
+  if (existsSync(path.join(dataDir,".mysql-only"))) throw new Error("SQLite retired. Load storage.env before running this command");
+  if (driver !== "sqlite") throw new Error("Unknown storage driver");
   const previousPath = path.join(dataDir, "research-test", "data.sqlite");
   const file = path.resolve(process.env.TRACECART_DB ?? process.env.TRACECART_TEST_DB
     ?? (existsSync(previousPath) ? previousPath : path.join(dataDir, "data.sqlite")));

@@ -5,6 +5,8 @@ import { ZipArchive } from "archiver";
 import parquet from "parquetjs-lite";
 import { eventDataset } from "./telemetry";
 import { eventMonotonicMs, pointerCaptureAudit } from "./pointer-audit";
+import { observedRequestTopology } from "./request-topology";
+import type { RequestPageLinkage } from "./request-linkage";
 
 interface SessionRow {
   sessionId: string;
@@ -33,7 +35,7 @@ interface SessionRow {
   actorMetadata?: Record<string, string | number | boolean>;
 }
 
-interface RequestRow {
+interface RequestRow extends Partial<RequestPageLinkage> {
   requestId: string;
   sessionId: string;
   serverReceivedAt: string;
@@ -225,6 +227,11 @@ export async function createParquetExport(exportDirectory: string, sessions: Ses
     app_received_monotonic_ns: row.appReceivedMonotonicNs, response_finished_monotonic_ns: row.responseFinishedMonotonicNs,
     timing_method: row.timingMethod, server_timestamp_semantics: row.serverTimestampSemantics,
     client_request_id: row.clientRequestId || undefined,
+    linkage_version: row.linkageVersion, linkage_evidence: row.linkageEvidence,
+    document_id: row.documentId, page_view_id: row.pageViewId, previous_page_view_id: row.previousPageViewId,
+    page_sequence: row.pageSequence, page_route: row.pageRoute, document_request_id: row.documentRequestId,
+    client_request_sequence: row.clientRequestSequence, previous_client_request_id: row.previousClientRequestId,
+    client_started_at: row.clientStartedAt, client_performance_now_ms: row.clientPerformanceNow,
     method: row.method,
     path: row.path,
     route_template: row.routeTemplate || undefined,
@@ -339,6 +346,11 @@ export async function createParquetExport(exportDirectory: string, sessions: Ses
     app_received_monotonic_ns: optionalString, response_finished_monotonic_ns: optionalString,
     timing_method: optionalString, server_timestamp_semantics: optionalString,
     client_request_id: optionalString,
+    linkage_version: optionalInt64, linkage_evidence: optionalString,
+    document_id: optionalString, page_view_id: optionalString, previous_page_view_id: optionalString,
+    page_sequence: optionalInt64, page_route: optionalString, document_request_id: optionalString,
+    client_request_sequence: optionalInt64, previous_client_request_id: optionalString,
+    client_started_at: optionalString, client_performance_now_ms: optionalDouble,
     method: { type: "UTF8" },
     path: { type: "UTF8" },
     route_template: optionalString,
@@ -368,6 +380,21 @@ export async function createParquetExport(exportDirectory: string, sessions: Ses
   }, requestRows);
 
   await writeParquet(path.join(directory, "trajectories.parquet"), eventSchema, trajectoryRows);
+  const topology = observedRequestTopology(requests, trajectories);
+  await writeParquet(path.join(directory, "page_views.parquet"), {
+    session_id: { type: "UTF8" }, document_id: { type: "UTF8" }, page_view_id: { type: "UTF8" },
+    page_route: optionalString, page_sequence: optionalInt64, previous_page_view_id: optionalString,
+    document_request_id: optionalString,
+  }, topology.pages);
+  await writeParquet(path.join(directory, "request_edges.parquet"), {
+    session_id: { type: "UTF8" }, document_id: { type: "UTF8" }, page_view_id: { type: "UTF8" },
+    source_client_request_id: { type: "UTF8" }, target_client_request_id: { type: "UTF8" },
+    relation: { type: "UTF8" }, evidence: { type: "UTF8" },
+  }, topology.requestEdges);
+  await writeParquet(path.join(directory, "page_edges.parquet"), {
+    session_id: { type: "UTF8" }, document_id: { type: "UTF8" }, source_page_view_id: { type: "UTF8" },
+    target_page_view_id: { type: "UTF8" }, relation: { type: "UTF8" }, evidence: { type: "UTF8" },
+  }, topology.pageEdges);
   for (const [fileName, dataset] of eventPartitions) {
     await writeParquet(path.join(directory, fileName), eventSchema, trajectoryRows.filter((row) => row.event_dataset === dataset));
   }
@@ -397,6 +424,9 @@ export async function createParquetExport(exportDirectory: string, sessions: Ses
   }, pointerAuditRows);
 
   const files = [
+    { name: "page_views.parquet", rows: topology.pages.length },
+    { name: "request_edges.parquet", rows: topology.requestEdges.length },
+    { name: "page_edges.parquet", rows: topology.pageEdges.length },
     { name: "sessions.parquet", rows: sessionRows.length },
     { name: "requests.parquet", rows: requestRows.length },
     { name: "trajectories.parquet", rows: trajectoryRows.length },

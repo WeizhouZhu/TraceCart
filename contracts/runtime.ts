@@ -1,6 +1,7 @@
 // 同一运行进程中的会话及业务状态契约；不包含平台业务函数。
 import type { SessionInfo, Order, PaymentSession, CartItem } from "./types";
 import type { FastifyRequest } from "fastify";
+import type { BrowserPageContext } from "./browser-page";
 export interface StoredSession extends SessionInfo {
   dataVersion?: number;
   taskVersion?: string;
@@ -27,5 +28,10 @@ export interface RequestBodyOrder { items?: Order["items"]; quote?: Order["quote
 export interface TraceRequest extends FastifyRequest {
   traceStart?: bigint; traceSessionId?: string; traceClientRequestId?: string;
   traceAppReceivedAt?: string; traceBodyParsedAt?: string; traceResponseReadyAt?: string;
+  tracePageLinkage?: Partial<BrowserPageContext> & {
+    linkageVersion?: number; linkageEvidence: "client_headers" | "server_document" | "unavailable";
+    clientRequestSequence?: number; previousClientRequestId?: string;
+    clientStartedAt?: string; clientPerformanceNow?: number;
+  };
 }
 

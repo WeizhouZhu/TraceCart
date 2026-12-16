@@ -1,3 +1,5 @@
+import {startArchive,archiveStatus,downloadArchive} from "./archive";
+import { summarySQL,unionStores,reviewEvidence } from "./mysql-review";
 import { DATA_VERSION } from "../../contracts/data-version";
 import { requestWindows, requestInWindow } from "../../contracts/collection-state";
 import { createReadStream } from "node:fs";
@@ -68,7 +70,7 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
   routes.get("/api/admin/summary", { preHandler: requireAdmin }, async (_request, reply) => {
     const { start, end } = requestWindowBounds("s.task_id", "s.id");
     // 每个会话只计算一次请求窗口。其余计数从索引读取，单条 SQL 保证统计时点一致。
-    const rows = research.collection.db.prepare(`WITH windows AS MATERIALIZED (
+    const rows = research.collection.mysql ? research.collection.db.prepare(summarySQL).all() : research.collection.db.prepare(`WITH windows AS MATERIALIZED (
       SELECT s.id,s.task_id,s.sample_id,s.data_json,${start} AS start_at,${end} AS end_at
       FROM completed_sessions s WHERE s.is_valid=1
     )
@@ -124,7 +126,10 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
       })),
     });
   });
-  routes.post("/api/admin/export", { preHandler: requireAdmin }, async () => {
+  routes.get("/api/admin/export/:jobId", { preHandler: requireAdmin }, async (request,reply) =>
+    reply.header("Cache-Control","no-store").send(await archiveStatus(exportDirectory,(request.params as {jobId:string}).jobId)));
+  routes.post("/api/admin/export", { preHandler: requireAdmin }, async (_request,reply) => {
+    if (research.collection.mysql) return reply.code(202).send(await startArchive(exportDirectory));
     const {records,taskRows,exportSessions,verdictRows} = research.collection.transaction(() => {
     const validSessions = research.collection.db.prepare("SELECT id,sample_id,data_json FROM completed_sessions WHERE is_valid=1").all();
     const sessionIds = new Set(validSessions.map(row => String(row.id)));
@@ -161,6 +166,7 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
   });
   routes.get("/api/admin/files/:batch/:file", { preHandler: requireAdmin }, async (request, reply) => {
     const { batch, file } = request.params as { batch: string; file: string };
+    if (research.collection.mysql) return downloadArchive(exportDirectory,batch,file,request,reply);
     const expectedFile = `tracecart-export-${batch}.zip`;
     if (!/^[0-9TZ-]+$/.test(batch) || file !== expectedFile) {
       return reply.code(400).send({ message: "文件路径无效" });
@@ -247,12 +253,13 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
   routes.get("/api/admin/review/samples/:sampleId", { preHandler: requireAdmin }, async (request, reply) => {
     const { sampleId } = request.params as { sampleId: string };
     if (!sampleId || sampleId.length > 80) return reply.code(400).send({ message: "样本编号无效" });
-    const session = research.collection.db.prepare("SELECT id AS sessionId,task_id AS taskId,sample_id AS sampleId FROM completed_sessions WHERE sample_id=? AND is_valid=1").get(sampleId);
+    const session = research.collection.mysql ? research.collection.db.prepare(unionStores("SELECT id AS sessionId,task_id AS taskId,sample_id AS sampleId FROM @db.sessions WHERE completed=1 AND is_delete=0 AND sample_id=? AND is_valid=1")).get(sampleId,sampleId) : research.collection.db.prepare("SELECT id AS sessionId,task_id AS taskId,sample_id AS sampleId FROM completed_sessions WHERE sample_id=? AND is_valid=1").get(sampleId);
     if (!session) return reply.code(404).send({ message: "样本编号不存在" });
     return reply.header("Cache-Control", "no-store").send({ ...session, collected: true });
   });
   routes.post("/api/admin/review/tasks/:id/delete", { preHandler: requireAdmin }, async (request, reply) => {
     const {id} = request.params as {id:string};
+    if (research.collection.mysql && research.collection.db.prepare("SELECT 1 FROM tracecart_history.tasks WHERE id=?").get(id)) return reply.code(409).send({message:"历史样本只读"});
     const state = research.collection.db.prepare("SELECT is_delete FROM tasks WHERE id=?").get(id);
     if (!state) return reply.code(404).send({message:"样本不存在"});
     const raw = (request.body as {reason?:unknown} | null)?.reason;
@@ -262,6 +269,7 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
   });
   routes.post("/api/admin/review/tasks/:id/invalidate", { preHandler: requireAdmin }, async (request, reply) => {
     const {id} = request.params as {id:string};
+    if (research.collection.mysql && research.collection.db.prepare("SELECT 1 FROM tracecart_history.tasks WHERE id=?").get(id)) return reply.code(409).send({message:"历史样本只读"});
     if (!research.collection.getTask(id)) return reply.code(404).send({message:"样本不存在"});
     const raw = (request.body as {reason?:unknown} | null)?.reason;
     if (raw !== undefined && (typeof raw !== "string" || raw.length > 500)) return reply.code(400).send({message:"无效原因最长500字"});
@@ -277,7 +285,7 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
   routes.get("/api/admin/review/tasks/:id/context", { preHandler: requireAdmin }, async (request, reply) => {
     const { id } = request.params as { id: string };
     if (!/^[a-f0-9-]{36}$/i.test(id)) return reply.code(400).send({ message: "任务ID无效" });
-    const rows = research.collection.db.prepare(`SELECT r.kind,r.session_id,r.data_json FROM completed_sessions s
+    const rows = research.collection.mysql ? reviewEvidence(research.collection.db,id,["agent_context_archive","agent_context_chunk"]).map(r=>({kind:r.kind,sessionId:r.sessionId,data:r.data as any})) : research.collection.db.prepare(`SELECT r.kind,r.session_id,r.data_json FROM completed_sessions s
       CROSS JOIN records r ON r.task_id=s.task_id AND r.session_id=s.id
       WHERE s.task_id=? AND r.kind IN ('agent_context_archive','agent_context_chunk') ORDER BY r.occurred_at,r.id`)
       .all(id).map(row => ({ kind: row.kind, sessionId: row.session_id, data: JSON.parse(String(row.data_json)) }));

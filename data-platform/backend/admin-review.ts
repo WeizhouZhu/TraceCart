@@ -1,10 +1,12 @@
-import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { reviewEvidence, reviewSQL, unionStores } from "./mysql-review";
+import {requestInWindow,requestWindows} from "../../contracts/collection-state";
+import type { SQLInputValue } from "node:sqlite";
 import type { ReviewDetail, ReviewPage, ReviewPoint, ReviewTask, ReviewTrajectory } from "../../contracts/review";
 import type { TaskVerdict } from "../../contracts/research";
 import type { TaskInstance } from "../../contracts/task";
 
 /** 展示层只需要只读查询能力，不依赖数据库实现或其他平台的服务模块。 */
-export interface ReviewQueryStore { db: Pick<DatabaseSync, "prepare"> }
+export interface ReviewQueryStore { db: Pick<import("../../contracts/query-store").QueryStore, "prepare">; mysql?:boolean }
 export type ResolveProductTitle = (slug: string) => string | undefined;
 export type ResolveCategoryName = (slug: string) => string | undefined;
 
@@ -99,10 +101,10 @@ export function listReviewTasks(research: ReviewQueryStore, query: Record<string
   const requestedPage = typeof query.page === "string" ? Number(query.page) : 1;
   const pageSize = 20;
   const where = filters.length ? "WHERE " + filters.join(" AND ") : "";
-  const total = Number(research.db.prepare(`SELECT COUNT(*) AS n FROM tasks t ${where}`).get(...args)!.n);
+  const total = research.mysql ? research.db.prepare(reviewSQL(where,true)).all(...args,...args).reduce((n,r)=>n+Number(r.n),0) : Number(research.db.prepare(`SELECT COUNT(*) AS n FROM tasks t ${where}`).get(...args)!.n);
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const page = Number.isSafeInteger(requestedPage) ? Math.min(pageCount, Math.max(1, requestedPage)) : 1;
-  const rows = research.db.prepare(`WITH page AS MATERIALIZED (
+  const rows = research.mysql ? research.db.prepare(reviewSQL(where)+` ORDER BY issued DESC,uuid DESC LIMIT 21 OFFSET ${(page-1)*pageSize}`).all(...args,...args) as unknown as ReviewRow[] : research.db.prepare(`WITH page AS MATERIALIZED (
     SELECT t.id FROM tasks t ${where} ORDER BY t.issued_at DESC,t.id DESC LIMIT ? OFFSET ?
   )
   ${taskProjection} FROM page CROSS JOIN tasks t ON t.id=page.id
@@ -121,14 +123,14 @@ export function canonicalReviewScenario(task: Pick<TaskInstance, "scenarioId" | 
 }
 
 export function getReviewDetail(research: ReviewQueryStore, taskId: string): ReviewDetail | null {
-  const row = research.db.prepare(`${taskProjection} FROM tasks t LEFT JOIN verdicts v ON v.task_id=t.id
+  const row = research.mysql ? research.db.prepare(reviewSQL("WHERE t.id=? AND t.is_delete=0")).get(taskId,taskId) as ReviewRow|undefined : research.db.prepare(`${taskProjection} FROM tasks t LEFT JOIN verdicts v ON v.task_id=t.id
     WHERE t.id=? AND t.is_delete=0 AND ${hasCompletedSession}`).get(taskId) as ReviewRow | undefined;
   if (!row) return null;
   const task = JSON.parse(row.task) as TaskInstance;
-  const sessions = research.db.prepare(`SELECT s.id,s.sample_id AS sampleId,s.started_at AS startedAt,
+  const sessions = research.mysql ? research.db.prepare(unionStores("SELECT id,sample_id AS sampleId,started_at AS startedAt,event_count AS trajectoryCount FROM @db.sessions WHERE completed=1 AND is_delete=0 AND task_id=?")+" ORDER BY startedAt,id").all(taskId,taskId) as unknown as ReviewDetail["sessions"] : research.db.prepare(`SELECT s.id,s.sample_id AS sampleId,s.started_at AS startedAt,
     (SELECT COUNT(*) FROM records r WHERE r.task_id=s.task_id AND r.session_id=s.id AND r.kind='trajectory') AS trajectoryCount
     FROM completed_sessions s WHERE s.task_id=? ORDER BY s.started_at,s.id`).all(taskId) as unknown as ReviewDetail["sessions"];
-  const contextReviews = research.db.prepare(`SELECT r.id,r.kind,r.data_json FROM completed_sessions s
+  const contextReviews = research.mysql ? reviewEvidence(research.db,taskId,["agent_context_review","agent_context_manual_review"]).map(r=>({...r.data,id:r.id,kind:r.kind})) : research.db.prepare(`SELECT r.id,r.kind,r.data_json FROM completed_sessions s
     CROSS JOIN records r ON r.task_id=s.task_id AND r.session_id=s.id
     WHERE s.task_id=? AND r.kind IN ('agent_context_review','agent_context_manual_review') ORDER BY r.occurred_at,r.rowid`)
     .all(taskId).map(row => ({ ...JSON.parse(String(row.data_json)), id: String(row.id), kind: String(row.kind) }) as Record<string, unknown>);
@@ -193,13 +195,21 @@ function normalizedPoint(ratio: number | null, coordinate: number | null, extent
 
 export function getReviewTrajectory(research: ReviewQueryStore, taskId: string, sessionId: string,
   resolveProductTitle: ResolveProductTitle, resolveCategoryName: ResolveCategoryName = () => undefined): ReviewTrajectory | null {
-  const session = research.db.prepare("SELECT id FROM completed_sessions WHERE task_id=? AND id=?").get(taskId, sessionId);
+  const session = research.mysql ? research.db.prepare(unionStores("SELECT id FROM @db.sessions WHERE completed=1 AND is_delete=0 AND task_id=? AND id=?")).get(taskId,sessionId,taskId,sessionId) : research.db.prepare("SELECT id FROM completed_sessions WHERE task_id=? AND id=?").get(taskId, sessionId);
   if (!session) return null;
-  const total = research.db.prepare("SELECT COUNT(*) AS n FROM records WHERE task_id=? AND session_id=? AND kind='trajectory'")
+  const evidence = research.mysql ? reviewEvidence(research.db,taskId,["trajectory","request","post_collection_request","collection_started","collection_resumed","collection_completed"],sessionId) : null;
+  const events = evidence?.filter(r=>r.kind==="trajectory");
+  const total = events ? {n:events.length} : research.db.prepare("SELECT COUNT(*) AS n FROM records WHERE task_id=? AND session_id=? AND kind='trajectory'")
     .get(taskId, sessionId) as { n: number };
   // 仅查询绘图和统计字段。页面不接收原始输入、票据、Cookie、查询参数或浏览器指纹；
   // 像素坐标与页面标识只在服务端用于归一化和分组，不直接输出。
-  const rows = research.db.prepare(`SELECT occurred_at AS receivedAt,
+  const rows = events ? events.slice(-TRACE_LIMIT).reverse().map(({data:d,occurredAt})=>{
+    let payload;
+    try { payload=JSON.parse(String(d.payloadJson)); } catch { payload={}; }
+    return {receivedAt:occurredAt,pageId:d.pageViewId,route:d.route,at:d.clientTimestamp,sequence:d.sequence,eventType:d.eventType,
+      x:d.clientX,y:d.clientY,width:d.viewportWidth,height:d.viewportHeight,ratioX:d.xRatio,ratioY:d.yRatio,
+      documentId:d.documentId,target:d.targetTrackId,keyCode:payload?.code,pointerType:payload?.pointerType} as TraceRow;
+  }) : research.db.prepare(`SELECT occurred_at AS receivedAt,
     json_extract(data_json,'$.pageViewId') AS pageId,json_extract(data_json,'$.route') AS route,
     json_extract(data_json,'$.clientTimestamp') AS at,json_extract(data_json,'$.sequence') AS sequence,
     json_extract(data_json,'$.eventType') AS eventType,
@@ -220,7 +230,12 @@ export function getReviewTrajectory(research: ReviewQueryStore, taskId: string, 
   const pages = new Map<string, ReviewPage>();
   const origin = chronological[0]?.at ?? 0;
   const search = { inputEvents: 0, suggestionRequests: 0, confirmedSubmissions: 0, keywordRequests: 0 };
-  const requests = research.db.prepare(`SELECT
+  const windows = requestWindows(evidence??[]);
+  const active = evidence?.filter(r=>requestInWindow(r,windows));
+  const requests = active ? {
+    suggestions:active.filter(r=>r.data.routeTemplate==="/api/store/search/suggestions").length,
+    keywords:active.filter(r=>r.data.routeTemplate==="/api/store/search" && Array.isArray(r.data.queryKeys) && r.data.queryKeys.includes("q")).length
+  } : research.db.prepare(`SELECT
     COUNT(CASE WHEN json_extract(r.data_json,'$.routeTemplate')='/api/store/search/suggestions' THEN 1 END) AS suggestions,
     COUNT(CASE WHEN json_extract(r.data_json,'$.routeTemplate')='/api/store/search'
       AND EXISTS (SELECT 1 FROM json_each(r.data_json,'$.queryKeys') WHERE value='q') THEN 1 END) AS keywords

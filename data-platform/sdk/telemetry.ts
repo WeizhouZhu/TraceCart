@@ -2,10 +2,18 @@ import type { TelemetryEvent } from "../../contracts/types";
 import { DATA_VERSION, POINTER_SAMPLE_INTERVAL_MS } from "../../contracts/data-version";
 import { createId } from "../../contracts/id";
 import { collectBrowserSnapshot } from "./fingerprint";
+import { browserPageContext, BROWSER_CONTEXT_EVENT, BROWSER_NETWORK_EVENT } from "../../contracts/browser-page";
 
 // 每份文档独立编号；页面仍向现有同源接口上报，不增加跨平台网络调用。
-const documentId = createId();
-let pageViewId = documentId;
+// 扩展在 document_start 加载时 HTML 种子尚未解析；身份必须延后到实际启用采集。
+let documentId = "";
+let pageViewId = "";
+function ensurePageContext() {
+  const context = browserPageContext();
+  documentId ||= context.documentId;
+  pageViewId ||= context.pageViewId;
+  return context;
+}
 let currentRoute = "";
 const MAX_QUEUE = 2_000;
 let sequence = 0;
@@ -87,7 +95,7 @@ function safeTarget(target: EventTarget | null) {
   };
 }
 
-function add(eventType: string, payload: Record<string, unknown> = {}) {
+function add(eventType: string, payload: Record<string, unknown> = {}, origin?: { pageViewId: string; route: string }) {
   if (capturePaused || (documentEnded && eventType !== "document_end")) return;
   if (queue.length >= MAX_QUEUE) {
     queue.shift();
@@ -95,11 +103,11 @@ function add(eventType: string, payload: Record<string, unknown> = {}) {
   }
   queue.push({
     id: createId(),
-    pageViewId,
+    pageViewId: origin?.pageViewId ?? pageViewId,
     sequence: ++sequence,
     eventType,
     clientTimestamp: new Date().toISOString(),
-    route: window.location.pathname + window.location.search,
+    route: origin?.route ?? window.location.pathname + window.location.search,
     payload: { documentId, performanceNow: performance.now(), visibilityState: document.visibilityState, hasFocus: document.hasFocus(), ...payload },
   });
   if (!documentEnded && queue.length >= 100) void flush();
@@ -263,16 +271,44 @@ export function trackBusiness(actionName: string, payload: Record<string, unknow
 }
 
 export function trackNetwork(payload: Record<string, unknown>) {
-  add("network_request", payload);
+  const validId = (value: unknown) => typeof value === "string" && /^[0-9a-f-]{36}$/i.test(value);
+  if (payload.documentId !== documentId || !validId(payload.clientRequestId) || !validId(payload.pageViewId)
+    || !["start", "response", "error"].includes(String(payload.phase))
+    || typeof payload.pageRoute !== "string" || !payload.pageRoute.startsWith("/")
+    || typeof payload.requestPath !== "string" || !/^\/(?!\/)[^?#\s]*$/.test(payload.requestPath)
+    || !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].includes(String(payload.method))) return;
+  // 网页生命周期通知只允许白名单字段，不能携带控制指令、凭据或来源真值。
+  const clean: Record<string, unknown> = { linkageVersion: 1, observation: "client_lifecycle",
+    documentId, pageViewId: payload.pageViewId, clientRequestId: payload.clientRequestId,
+    phase: payload.phase, method: payload.method, requestPath: payload.requestPath.slice(0, 1000),
+    pageRoute: payload.pageRoute.split(/[?#]/)[0].slice(0, 1000) };
+  for (const key of ["previousPageViewId", "previousClientRequestId", "documentRequestId"]) {
+    const value = payload[key];
+    if (typeof value === "string" && /^[A-Za-z0-9._:-]{1,100}$/.test(value)) clean[key] = value;
+  }
+  for (const key of ["pageSequence", "clientRequestSequence", "clientPerformanceNow", "elapsedMs", "statusCode"]) {
+    const value = payload[key];
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) clean[key] = value;
+  }
+  for (const key of ["clientStartedAt", "clientObservedAt"]) {
+    const value = payload[key];
+    if (typeof value === "string" && value.length <= 80 && Number.isFinite(Date.parse(value))) clean[key] = value;
+  }
+  if (typeof payload.errorType === "string" && /^[A-Za-z]{1,40}$/.test(payload.errorType)) clean.errorType = payload.errorType;
+  add("network_request", clean, { pageViewId: String(clean.pageViewId), route: String(clean.pageRoute) });
 }
 
 export function trackPageView(route: string) {
-  if (currentRoute === route) return;
-  if (currentRoute) add("route_leave", { route: currentRoute, nextRoute: route, scrollX: window.scrollX, scrollY: window.scrollY });
-  pageViewId = createId();
+  const context = ensurePageContext();
+  if (currentRoute === route && pageViewId === context.pageViewId) return;
+  if (currentRoute) add("route_leave", { route: currentRoute, nextRoute: route, nextPageViewId: context.pageViewId,
+    scrollX: window.scrollX, scrollY: window.scrollY }, { pageViewId, route: currentRoute });
+  pageViewId = context.pageViewId;
   currentRoute = route;
   add("page_view", {
     pageViewId,
+    linkageVersion: 1, pageSequence: context.pageSequence, previousPageViewId: context.previousPageViewId,
+    documentRequestId: context.documentRequestId,
     route,
     title: document.title,
     viewportWidth: window.innerWidth,
@@ -294,8 +330,20 @@ async function submitBrowserSnapshot() {
 /** 三类主体、全部任务共用同一个 10Hz 位置时钟。 */
 export function initTelemetry(prioritizeClose = false) {
   if (initialized) return;
+  ensurePageContext();
   initialized = true;
   window.__tracecartFinalize = finalizeTelemetry;
+  window.addEventListener(BROWSER_CONTEXT_EVENT, () => {
+    if (!documentEnded && !capturePaused) trackPageView(window.location.pathname + window.location.search);
+  });
+  window.addEventListener(BROWSER_NETWORK_EVENT, (event) => {
+    try {
+      const detail: unknown = (event as CustomEvent).detail;
+      if (typeof detail !== "string" || detail.length > 12000) return;
+      const payload: unknown = JSON.parse(detail);
+      if (payload && typeof payload === "object" && !Array.isArray(payload)) trackNetwork(payload as Record<string, unknown>);
+    } catch { /* 客户端观测信号不可影响业务或采集队列。 */ }
+  });
 
   try {
     const parsed = JSON.parse(localStorage.getItem("store.pending") ?? "null") as { events?: TelemetryEvent[]; retryCount?: number } | TelemetryEvent[] | null;

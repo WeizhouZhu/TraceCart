@@ -1,9 +1,20 @@
 import type { CartResponse, CatalogPayload, CheckoutDraft, Order, PaymentMethod, PaymentSession, Product, ProductResponse, ProductSuggestion, ProductVariantsResponse, SearchResponse, SessionInfo } from "../../../contracts/types";
+import { startBrowserRequest, browserRequestHeaders, publishBrowserNetwork } from "../../../contracts/browser-page";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, { ...init, credentials: "include", headers: {
-    ...(init?.body == null ? {} : { "Content-Type": "application/json" }), ...init?.headers,
-  } });
+  const context = startBrowserRequest();
+  const headers = browserRequestHeaders(context, init?.headers);
+  if (init?.body != null && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  const detail = { method: init?.method ?? "GET", requestPath: path.split("?")[0] };
+  publishBrowserNetwork(context, { ...detail, phase: "start" });
+  let response: Response;
+  try {
+    response = await fetch(path, { ...init, credentials: "include", headers });
+    publishBrowserNetwork(context, { ...detail, phase: "response", statusCode: response.status });
+  } catch (error) {
+    publishBrowserNetwork(context, { ...detail, phase: "error", errorType: error instanceof Error ? error.name : "Error" });
+    throw error;
+  }
   if (!response.ok) {
     const body = await response.json().catch(() => ({ message: "请求失败" }));
     throw new Error(body.message ?? `请求失败（${response.status}）`);

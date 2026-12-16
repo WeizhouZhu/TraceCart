@@ -167,17 +167,25 @@ export function AdminPage() {
   async function createExport() {
     setBusy(true);
     try {
-      const result = await jsonRequest<{
-        archive: { name: string; url: string; bytes: number };
+      type ExportResult = {
+        jobId?:string;failed?:boolean;done?:number;total?:number;
+        archive?: { name: string; url: string; bytes: number };
         files: Array<{ name: string; rows: number }>;
-      }>("/api/admin/export", { method: "POST", body: "{}" });
+      };
+      let result = await jsonRequest<ExportResult>("/api/admin/export", { method: "POST", body: "{}" });
+      while(!result.archive) {
+        if (!result.jobId || result.failed) throw new Error("归档生成失败，请重试");
+        setMessage(result.total ? `正在打包有效会话 ${result.done}/${result.total}` : "正在准备会话归档");
+        await new Promise(resolve=>setTimeout(resolve,2000));
+        result=await jsonRequest<ExportResult>("/api/admin/export/"+result.jobId);
+      }
       const link = document.createElement("a");
       link.href = result.archive.url;
       link.download = result.archive.name;
       document.body.appendChild(link);
       link.click();
       link.remove();
-      setMessage(`已生成并下载有效样本导出 ${result.archive.name}。`);
+      setMessage(`已开始下载有效样本归档 ${result.archive.name}。`);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "导出失败");
     } finally {

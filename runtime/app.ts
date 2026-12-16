@@ -68,8 +68,8 @@ export async function createApplication() {
   const surface: Surface = process.env.TRACECART_SURFACE === "control" ? "control" : "storefront";
   if (surface === "control" && (!configuredOrigin || !process.env.CONTROL_ORIGIN)) throw new Error("Control requires PUBLIC_ORIGIN and CONTROL_ORIGIN");
   const routes = surfaceRoutes(app, surface);
-  app.addHook("onRequest", async () => {
-    if (surface === "control") {
+  app.addHook("onRequest", async request => {
+    if (surface === "control" && (!research.collection.mysql || request.method !== "GET" || request.url.startsWith("/api/collection/"))) {
       researchSessions.clear();
       for (const session of research.collection.allSessions<StoredSession>()) researchSessions.set(session.sessionId, session);
     }
@@ -101,15 +101,15 @@ export async function createApplication() {
   async function persistSourceSubtypes() { await writeJson("source-subtypes.json", sourceSubtypes) }
   function isResearchSession(sessionId: string) { return Boolean(researchSessions.get(sessionId)?.collectionTaskId) }
   async function persistOrders(sessionId: string) {
-    if (isResearchSession(sessionId)) research.collection.saveBusinessRows("orders", orders.filter((row) => isResearchSession(row.sessionId)));
+    if (isResearchSession(sessionId)) research.collection.saveBusinessRows("orders", orders.filter((row) => row.sessionId === sessionId));
     else await writeJson("orders.json", orders.filter((row) => !isResearchSession(row.sessionId)));
   }
   async function persistPayments(sessionId: string) {
-    if (isResearchSession(sessionId)) research.collection.saveBusinessRows("payments", payments.filter((row) => isResearchSession(row.sessionId)));
+    if (isResearchSession(sessionId)) research.collection.saveBusinessRows("payments", payments.filter((row) => row.sessionId === sessionId));
     else await writeJson("payments.json", payments.filter((row) => !isResearchSession(row.sessionId)));
   }
   async function persistCarts(sessionId: string) {
-    if (isResearchSession(sessionId)) research.collection.saveBusinessRows("carts", carts.filter((row) => isResearchSession(row.sessionId)));
+    if (isResearchSession(sessionId)) research.collection.saveBusinessRows("carts", carts.filter((row) => row.sessionId === sessionId));
     else await writeJson("carts.json", carts.filter((row) => !isResearchSession(row.sessionId)));
   }
 

@@ -4,6 +4,7 @@ import {transformWithOxc} from 'vite';
 const strip=s=>s.replace(/^import .*;\r?\n/gm,'').replace(/\bexport /g,'');
 const versions=strip(await readFile('contracts/data-version.ts','utf8'));
 const fingerprint=strip(await readFile('data-platform/sdk/fingerprint.ts','utf8'));
+const browserPage=strip(await readFile('contracts/browser-page.ts','utf8'));
 let sdk=strip(await readFile('data-platform/sdk/telemetry.ts','utf8'));
 sdk=sdk.replace(/declare global \{ interface Window .*\r?\n/,'').replace('  window.__tracecartFinalize = finalizeTelemetry;','');
 sdk=sdk.replace('batchId: createId(), pageViewId, batchSequence:', 'captureTransport: "human_page", expectedSessionId: humanSessionId, batchId: createId(), pageViewId, batchSequence:');
@@ -33,6 +34,6 @@ function inspect(){
 }
 setInterval(inspect,100);inspect();
 `;
-const source=`(()=>{const createId=()=>crypto.randomUUID();\n${versions}\n${fingerprint}\n${sdk}\n${bootstrap}})();`;
+const source=`(()=>{const createId=()=>crypto.randomUUID();\n${versions}\n${browserPage}\n${fingerprint}\n${sdk}\n${bootstrap}})();`;
 const result=await transformWithOxc(source,'human-capture.ts',{target:'es2022'});
 await mkdir('dist',{recursive:true});await writeFile('dist/human-capture.js',result.code);
