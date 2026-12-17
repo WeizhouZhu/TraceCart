@@ -223,7 +223,7 @@ export function getReviewTrajectory(research: ReviewQueryStore, taskId: string, 
     ORDER BY occurred_at DESC,id DESC LIMIT ?`).all(taskId, sessionId, TRACE_LIMIT) as unknown as TraceRow[];
   const chronological = rows.map((row) => {
     const eventTime = Date.parse(row.at ?? "");
-    return { row, at: Number.isFinite(eventTime) ? eventTime : Date.parse(row.receivedAt) };
+    return { row, at: eventTime };
   }).filter(({ at }) => Number.isFinite(at)).sort((a, b) =>
     a.at - b.at || (a.row.sequence ?? 0) - (b.row.sequence ?? 0),
   );

@@ -72,7 +72,7 @@ export function normalizeTelemetryBatch(input: unknown) {
     if (!eventType || !route) continue;
     const payload = safeValue(event.payload) as Record<string, unknown> | null;
     events.push({
-      id: text(event.id, 100), pageViewId: text(event.pageViewId ?? body.pageViewId, 100),
+      id: text(event.id, 100), pageViewId: text(event.pageViewId, 100),
       sequence: integer(event.sequence), eventType, clientTimestamp: text(event.clientTimestamp, 80),
       route, payload: payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {},
     });

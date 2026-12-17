@@ -79,7 +79,7 @@ test("human navigation revokes a pagehide candidate and a later complete documen
   expect(second.eventCount).toBe(2);
 });
 
-test.each([999, 1000, 1001])("human close accepts missing trajectory after %i ms only within the delivery window", delay => {
+test.each([999, 1000, 1001, 10000, 10001])("human close accepts missing trajectory after %i ms only within the delivery window", delay => {
   const received = Date.parse("2026-12-02T00:00:00.000Z");
   const session = { sessionId: "s", collectionTaskId: "t", sourceSubtype: "human.manual" } as StoredSession;
   const rows: ResearchRecord[] = [];
@@ -97,7 +97,7 @@ test.each([999, 1000, 1001])("human close accepts missing trajectory after %i ms
     payloadJson: JSON.stringify({ finalSequence: 2, eventCount: 2, priorityClose: true }) });
   expect(complete).toThrow("document sequence incomplete");
   write("trajectory", { documentId: "doc", sequence: 1, serverReceivedAt: new Date(received + delay).toISOString() });
-  if (delay <= 1000) expect(complete()).toMatchObject({ eventCount: 2 });
+  if (delay <= 10000) expect(complete()).toMatchObject({ eventCount: 2 });
   else {
     expect(complete).toThrow("document close delivery timed out");
     expect(rows.some(row => row.kind === "collection_completed")).toBe(false);

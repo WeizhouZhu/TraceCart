@@ -58,16 +58,27 @@ const bootstrap=`
 const businessRoute=()=>/^\\/(?:$|search$|product\\/[^/]+$|cart$|checkout$|favorites$|compare$|orders$|order\\/[^/]+$|service$|payment\\/.*$)/.test(location.pathname);
 let active=false,checked=false,checking=false;
 let captureSessionId;
+// The page module can issue its first API request while the worker resolves capture mode.
+const earlyNetwork=[];
+function rememberNetwork(event){
+ if(typeof event.detail==="string" && event.detail.length<=12000 && earlyNetwork.length<64)earlyNetwork.push(event.detail);
+}
+function stopBuffer(){window.removeEventListener(BROWSER_NETWORK_EVENT,rememberNetwork);earlyNetwork.length=0;}
+window.addEventListener(BROWSER_NETWORK_EVENT,rememberNetwork);
+setTimeout(stopBuffer,10000);
 async function inspectRoute(){
  if(capturePaused){clearInterval(routeTimer);return;}
  if(!checked){
   if(checking||!businessRoute())return;checking=true;
-  try{const mode=await chrome.runtime.sendMessage({type:'capture_enabled'});if(mode?.enabled===false){clearInterval(routeTimer);return;}if(mode?.enabled!==true)return;
+  try{const mode=await chrome.runtime.sendMessage({type:'capture_enabled'});if(mode?.enabled===false){stopBuffer();clearInterval(routeTimer);return;}if(mode?.enabled!==true)return;
    captureSessionId=mode.sessionId;captureDataVersion=mode.dataVersion;checked=true;}
   finally{checking=false;}
  }
  if(document.readyState==='loading'&&!document.querySelector('meta[name="browser-page-context"]'))return;
- if(!active&&businessRoute()&&document.documentElement){active=true;trackPageView(location.pathname+location.search);initTelemetry();}
+ if(!active&&businessRoute()&&document.documentElement){active=true;trackPageView(location.pathname+location.search);initTelemetry();
+  for(const raw of earlyNetwork){try{trackNetwork(JSON.parse(raw));}catch{}}
+  stopBuffer();
+ }
  else if(active&&!documentEnded&&businessRoute())trackPageView(location.pathname+location.search);
 }
 const routeTimer=setInterval(()=>void inspectRoute().catch(()=>{}),100);void inspectRoute().catch(()=>{});

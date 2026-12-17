@@ -43,6 +43,20 @@ def run():
                         page = browser.new_page()
                         page_errors = []
                         page.on('pageerror', lambda error: page_errors.append(str(error)))
+                        if mode == 'human':
+                            page.request.post(origin + '/qa/reset')
+                            page.goto(origin + '/?race=1')
+                            page.wait_for_timeout(350)
+                            page.evaluate("navigator.sendBeacon=()=>false")
+                            page.close()
+                            page = browser.new_page()
+                            page.wait_for_timeout(700)
+                            closed = page.request.get(origin + '/qa/records').json()['events']
+                            phases = sorted(e['payload']['phase'] for e in closed if e['eventType']=='network_request')
+                            print('cold start and close', phases, len(closed))
+                            end = next(e for e in closed if e['eventType']=='document_end')
+                            assert sorted(e['sequence'] for e in closed)==list(range(1,end['sequence']+1))
+                            assert phases == ['response','start']
                         page.request.post(origin + '/qa/reset')
                         page.goto(origin + ('/?human=1' if mode == 'human' else '/'))
                         page.wait_for_function('typeof qaApi !== "undefined"')

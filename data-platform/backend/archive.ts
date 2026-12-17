@@ -10,7 +10,7 @@ const valid = (id:string)=>/^[a-f0-9-]{36}$/.test(id);
 export async function startArchive(root:string) {
   if (current) return {jobId:current};
   const jobId=current=randomUUID();
-  const dir=path.join(root,"job-"+jobId);
+  const dir=path.join(root,"research-"+jobId);
   try {
     await mkdir(dir,{mode:0o700});
     const child=spawn("python3",["deploy/session-archive.py",dir],{stdio:["ignore","ignore","inherit"]});
@@ -23,7 +23,7 @@ export async function startArchive(root:string) {
 
 export async function archiveStatus(root:string,jobId:string) {
   if (!valid(jobId)) return {failed:true};
-  const dir=path.join(root,"job-"+jobId);
+  const dir=path.join(root,"research-"+jobId);
   const file=await stat(path.join(dir,"sessions.tar")).catch(()=>null);
   if(file && Date.now()-file.mtimeMs<86400000) return {archive:{
     name:"tracecart-"+jobId+".tar",url:"/api/admin/files/"+jobId+"/sessions.tar",bytes:file.size
@@ -49,5 +49,5 @@ export async function downloadArchive(root:string,id:string,file:string,req:Fast
   }
   return reply.type("application/x-tar").header("Content-Length",end-start+1)
     .header("Content-Disposition",`attachment; filename="${archive.name}"`)
-    .send(createReadStream(path.join(root,"job-"+id,file),{start,end}));
+    .send(createReadStream(path.join(root,"research-"+id,file),{start,end}));
 }

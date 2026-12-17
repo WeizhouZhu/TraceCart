@@ -91,6 +91,7 @@ test("human pagehide sends a standalone end marker before a large unfinished upl
   expect(batches.length).toBeGreaterThan(1);
   expect(batches[0].events).toEqual([expect.objectContaining({ sequence: 114, eventType: "document_end",
     payload: expect.objectContaining({ finalSequence: 114, priorityClose: true }) })]);
-  expect(batches[1].events[0].sequence).toBe(1);
+  // First 20 events already have a foreground fetch. Send never-attempted events first.
+  expect(batches[1].events[0].sequence).toBe(21);
   expect(beacons.reduce((sum, blob) => sum + blob.size, 0)).toBeLessThanOrEqual(60 * 1024);
 });

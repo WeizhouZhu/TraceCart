@@ -28,6 +28,19 @@ cmp verified.json recheck.json
 
 ## 下载
 
-管理员 POST /api/admin/export 获取 jobId，GET /api/admin/export/:jobId 查询进度和下载地址。最终文件为 TAR，支持 Range，链接有效期 24 小时。后续导出清理过期任务。归档包含 manifest.json、schema.json、sessions.jsonl 及 sessions/<sampleId>.msgpack.zst。索引提供文件大小与 SHA-256。每个会话先 Zstandard 解压，再 MessagePack 解码。请求只包含采集有效时间窗内的记录，未分配页面的请求和事件位于 unassignedRequests 和 unassignedEvents。页面跳转只使用显式关联。下载无需将全量数据放入浏览器内存。
+管理员 POST /api/admin/export 获取 jobId，GET /api/admin/export/:jobId 查询进度和下载地址。最终文件为 TAR，支持 Range，链接有效期 24 小时。后续导出清理过期任务。归档包含 manifest.json、schema.json、sessions.jsonl、labels.jsonl 及 sessions/<sampleId>.msgpack.zst。索引提供文件大小与 SHA-256。每个会话先 Zstandard 解压，再 MessagePack 解码。主请求计数覆盖有效时间窗，窗外请求另存于 outsideWindowRequests，未分配页面的请求和事件位于 unassignedRequests 和 unassignedEvents。页面跳转只使用显式关联。下载无需将全量数据放入浏览器内存。
 
 导出脚本按一致性快照逐会话生成压缩文件，未变更的会话复用缓存。未变更的完整归档通过硬链接复用。缓存和归档位于 collection/exports，需监控磁盘空间。
+
+## MySQL 研究下载
+
+服务端直接导出研究数据。labels.jsonl 保存 sampleId、原始 label、actor（Human、Script、Agent）、sourceSubtype、experimentId、scenarioId、实验 batchId 和完整 task，以 sampleId 连接 sessions.jsonl。文件名和索引不能作为模型特征。使用 python deploy/verify-archive.py sessions.tar 校验研究包。
+
+每个会话包含 pages、unassignedRequests 和 unassignedEvents。页面数组下标标识页面，document 标识会话内文档，previous 指向显式前驱页，未知或多义时为 null。事件取 clientTimestamp，请求取 clientStartedAt。clientOffsetMs 相对最早保留的客户端时间，缺失值为 null，排在末尾。服务端仅按原入库规则核对有效采集窗口和过滤前总数。清单和索引报告过滤后的条数。
+
+按已完成、有效、未删除的会话导出。请求和事件保留原始字段，包括 payloadJson、请求参数、协议、标识符和原始时间。页面保留原始页面及文档 ID、路由、前驱和局部索引。browserSnapshots 的 data.componentsJson 是原始浏览器环境，未混淆。session 保留会话信息，business 和 businessState 分别保存业务流水及状态，verdict 保留业务判定，agentContexts 保存 Agent 上下文及分片。包内含敏感环境和实验数据，应限制访问。
+
+排除上传批次、采集生命周期、采集授权、传输模式、控制事件和采集质量检查。实验 batchId 与上传批次无关。网络事件 elapsedMs 为客户端观测值。原始库仍用于审计。独立的 Windows SQLite 测试导出沿用本地格式。研究包使用 research- 任务目录，旧下载链接失效。归档脚本内容变更后自动重建缓存。
+
+
+每条请求及事件单独携带 serverTiming，缺失的字段省略。客户端时间轴不使用该对象。请求的 appReceivedAt 是应用收到请求的时间，bodyParsedAt、responseReadyAt、responseFinishedAt 分别对应解析完成、响应就绪、响应完成。当前请求的旧字段 serverReceivedAt 实际表示响应完成，历史记录按 serverTimestampSemantics 解读。durationMs 为处理毫秒数，两个 MonotonicNs 字段为同一进程内的纳秒字符串。事件的 serverReceivedAt 是整批接收时间，可能暴露上传批次，建模前应单独处理。

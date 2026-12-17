@@ -357,8 +357,8 @@ export function registerDataRoutes(routes: FastifyInstance, deps: DataRoutesDepe
         recordResearch(session, "trajectory", {
           eventId: String(event.id || randomUUID()), sessionId: session.sessionId,
           documentId: String(payload.documentId ?? batch.pointerSampling?.documentId ?? ""),
-          pageViewId: String(event.pageViewId || batch.pageViewId || ""), sequence: Number(event.sequence ?? 0),
-          eventType: String(event.eventType ?? "unknown"), clientTimestamp: String(event.clientTimestamp ?? receivedAt),
+          pageViewId: String(event.pageViewId || (Number(session.dataVersion)>=10 ? "" : batch.pageViewId) || ""), sequence: Number(event.sequence ?? 0),
+          eventType: String(event.eventType ?? "unknown"), clientTimestamp: String(event.clientTimestamp ?? ""),
           serverReceivedAt: receivedAt, route: String(event.route ?? ""),
           clientX: numberOrNull(payload.clientX), clientY: numberOrNull(payload.clientY),
           pageX: numberOrNull(payload.pageX), pageY: numberOrNull(payload.pageY),

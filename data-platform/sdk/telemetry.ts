@@ -20,6 +20,7 @@ let sequence = 0;
 let batchSequence = 0;
 let queue: TelemetryEvent[] = [];
 let initialized = false;
+let humanDelivery = false;
 let capturePaused = false;
 let captureDataVersion = DATA_VERSION;
 let latestPointer: PointerEvent | null = null;
@@ -110,7 +111,7 @@ function add(eventType: string, payload: Record<string, unknown> = {}, origin?: 
     route: origin?.route ?? window.location.pathname + window.location.search,
     payload: { documentId, performanceNow: performance.now(), visibilityState: document.visibilityState, hasFocus: document.hasFocus(), ...payload },
   });
-  if (!documentEnded && queue.length >= 100) void flush();
+  if (!documentEnded && queue.length >= (humanDelivery ? 20 : 100)) void flush();
 }
 
 async function flush(useBeacon = false, prioritizeClose = false) {
@@ -149,7 +150,7 @@ async function flush(useBeacon = false, prioritizeClose = false) {
     // true 只表示浏览器接收发送任务，不代表服务端提交；不删队列、不清重试状态。
     unconfirmedBeaconAttempts += 1;
     // 关闭时分批尽力发送全部未确认事件；每片稳定eventId，服务端只认可实际完整落库。
-    const pending = [...(inFlight ?? []), ...queue];
+    const pending = prioritizeClose ? [...queue, ...(inFlight ?? [])] : [...(inFlight ?? []), ...queue];
     const terminal = prioritizeClose ? pending.find(event => event.eventType === "document_end"
       && event.payload?.documentId === documentId) : undefined;
     const outstanding = terminal ? [terminal, ...pending.filter(event => event !== terminal)] : pending;
@@ -169,13 +170,18 @@ async function flush(useBeacon = false, prioritizeClose = false) {
         part = part.slice(0, Math.ceil(part.length / 2));
       }
       if (blob.size > budget) break; // 不丢事件、不伪称已确认；未发送部分仍保留待重传。
-      try {
-        const sent = navigator.sendBeacon?.("/api/events", blob);
-        if (!sent) break;
-        batchSequence += 1;
-        offset += part.length;
-        sentBytes += blob.size;
-      } catch { break; }
+      let sent = false;
+      try { sent = navigator.sendBeacon?.("/api/events", blob) === true; } catch { /* try keepalive */ }
+      if (!sent) {
+        if (!prioritizeClose) break;
+        // Shares the browser budget. Never acknowledge or discard on enqueue.
+        try {
+          void fetch("/api/events", {method:"POST", credentials:"include", body:blob, keepalive:true}).catch(()=>{});
+        } catch { break; }
+      }
+      batchSequence += 1;
+      offset += part.length;
+      sentBytes += blob.size;
     }
     persistPending();
     return;
@@ -332,6 +338,7 @@ export function initTelemetry(prioritizeClose = false) {
   if (initialized) return;
   ensurePageContext();
   initialized = true;
+  humanDelivery = prioritizeClose;
   window.__tracecartFinalize = finalizeTelemetry;
   window.addEventListener(BROWSER_CONTEXT_EVENT, () => {
     if (!documentEnded && !capturePaused) trackPageView(window.location.pathname + window.location.search);
@@ -452,6 +459,7 @@ export function initTelemetry(prioritizeClose = false) {
   window.addEventListener("beforeunload", () => {
     add("page_leave", { scrollY: window.scrollY });
     if (!prioritizeClose) void flush(true);
+    else void flush();
   });
   window.addEventListener("error", (event) => add("client_error", { errorType: event.error?.name ?? "Error", sameOriginScript: event.filename?.startsWith(location.origin) ?? false }));
   window.addEventListener("unhandledrejection", (event) => add("unhandled_rejection", { reasonType: event.reason?.constructor?.name ?? typeof event.reason }));

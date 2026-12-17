@@ -45,3 +45,9 @@ export function seedDocumentPage(html: string, requestId: string, pathname: stri
   const markup = `<meta name="browser-page-context" content="${encodeURIComponent(JSON.stringify(context))}">`;
   return { html: html.replace("</head>", markup + "</head>"), context };
 }
+
+// Deferred classic scripts and the storefront module execute in document order.
+export function injectHumanCapture(html:string) {
+  const tag = '<script src="/api/human-capture/module.js" defer></script>';
+  return html.replace(/<head(?:\s[^>]*)?>/i, head=>head+tag);
+}

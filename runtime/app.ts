@@ -1,3 +1,4 @@
+import { injectHumanCapture } from "../data-platform/backend/request-linkage";
 import { activeCompletion } from "../contracts/collection-state";
 import { controlLoginDocument } from "./control-login";
 // 统一组合入口：仅在这里连接三个项目的端口，业务模块不互相加载实现。
@@ -357,7 +358,7 @@ export async function createApplication() {
     const session = findCommerceSession(readSignedCookie(request, "tc_session"));
     if (session?.sourceSubtype !== "human.manual" || !session.humanCapture || !isCollectionActive(session)) return payload;
     reply.header("Cache-Control", "no-store");
-    return payload.replace("</head>", '<script src="/api/human-capture/module.js" defer></script></head>');
+    return injectHumanCapture(payload);
   });
   registerCollectionLifecycle(routes, lifecycle);
   registerDataRoutes(routes, {

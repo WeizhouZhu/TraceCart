@@ -1,6 +1,6 @@
 const names: Record<string, string> = {
   "human.manual": "人工访问", "script.playwright": "浏览器脚本", "script.playwright_human": "拟人浏览器脚本",
-  "script.http_client": "HTTP 脚本", "ai.visual_gui": "视觉 Agent", "ai.browser_semantic": "语义 Agent",
+  "script.selenium": "Selenium", "script.pyautogui": "PyAutoGUI", "script.http_client": "历史 HTTP 脚本", "ai.visual_gui": "视觉 Agent", "ai.browser_semantic": "语义 Agent",
   "ai.workflow_hybrid": "工作流 Agent", "ai.multi_agent": "多 Agent",
 };
 const taskNames: Record<string,string> = {

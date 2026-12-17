@@ -23,7 +23,7 @@ export interface LifecycleDependencies {
   isCollectionActive?(session: StoredSession): boolean;
 }
 export interface DocumentCompletion { documentId: string; finalSequence: number; eventCount: number }
-const HUMAN_CLOSE_GRACE_MS = 1_000;
+const HUMAN_CLOSE_GRACE_MS = 10_000;
 
 /** 结束仅承认已入库的逐文档连续序列；不可用客户端“已发送”替代确认。 */
 export function completeCollection(deps: LifecycleDependencies, session: StoredSession, documents: DocumentCompletion[], origin: string) {

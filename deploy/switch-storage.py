@@ -98,7 +98,7 @@ if __name__=="__main__":
     cache=imports/"session-cache"
     info=json.loads((cache/"full.json").read_text())
     job=info["job"]
-    require(job.startswith("job-") and "/" not in job and info["size"]==archive["bytes"],"wrong cached archive")
+    require(job.startswith("research-") and "/" not in job and info["size"]==archive["bytes"],"wrong cached archive")
     exports=data/"exports"
     dest=exports/"session-cache"
     dest.mkdir(mode=0o700,exist_ok=True)
@@ -107,7 +107,7 @@ if __name__=="__main__":
     require(len(hashes)==report["valid"][0],"incomplete cache")
     checks=[f for f in cache.glob("*.sha256") if f.read_text() in hashes]
     require(len(checks)==len(hashes),"missing cache entries")
-    for path in [imports/job/"sessions.tar",*checks,*(f.with_suffix(".zst") for f in checks)]:
+    for path in [imports/job/"sessions.tar",*checks,*(f.with_suffix(".count") for f in checks),*(f.with_suffix(".zst") for f in checks)]:
         target=exports/path.relative_to(imports)
         if not target.exists():
             os.link(path,target)

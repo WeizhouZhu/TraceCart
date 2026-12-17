@@ -1,3 +1,4 @@
+import {pageQuality} from "./page-quality";
 import { effectiveResumptions } from "../../contracts/collection-state";
 import { isPaymentMethod, type Product } from "../../contracts/types";
 import { createHash } from "node:crypto";
@@ -187,6 +188,10 @@ function buildVerifier(catalog: TaskCatalogPort, businessOnly: boolean) {
       qualityChecks.trajectory = rowsOf(scoped, "trajectory").length > 0;
       qualityChecks.telemetry_batch = rowsOf(scoped, "telemetry_batch").some(row => Number(row.data.acceptedCount) > 0);
       Object.assign(qualityChecks, captureQuality(scoped));
+      // Version comes from server-stamped batch metadata, never the browser's claim.
+      if (records.some(r=>r.kind==="telemetry_batch" && Number(r.data.dataVersion)>=10)) {
+        Object.assign(qualityChecks,pageQuality(records,start?.sessionId??""));
+      }
       qualityChecks.collection_lifecycle = windowValid;
       qualityChecks.duration_limit = checks.duration_limit;
       qualityChecks.foreground_continuous = checks.foreground_continuous;
