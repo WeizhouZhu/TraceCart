@@ -6,6 +6,10 @@ readonly SOURCE_DIR="$ROOT_DIR/source"
 
 cd "$SOURCE_DIR"
 
+# Do not pass runtime database access to dependency hooks, tests or builds.
+unset TRACECART_DB TRACECART_TEST_DB TRACECART_DATA_DIR
+for name in "${!TRACECART_MYSQL_@}"; do unset "$name"; done
+export TRACECART_DB_DRIVER=sqlite
 corepack pnpm install --frozen-lockfile
 corepack pnpm run check
 
